@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Bodoni Moda", Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-sans: "Archivo", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-paper: #F5F2EB;
+  --color-ivory: #FCFBF8;
+  --color-sand: #EAE5DA;
+  --color-obsidian: #242520;
+  --color-ink: #292A26;
+  --color-ink-muted: #5F6058;
+  --color-hairline: #C8C4BA;
+  --color-heritage: #14532D;
+  --color-stone-accent: #B4A38C;
+}
+
+@layer base {
+  :root {
+    --surface-paper: #F5F2EB;
+    --surface-ivory: #FCFBF8;
+    --surface-sand: #EAE5DA;
+    --surface-obsidian: #242520;
+    --ink-primary: #292A26;
+    --ink-secondary: #5F6058;
+    --border-hairline: #C8C4BA;
+    --accent-emerald: #14532D;
+    --accent-bronze: #8E6E46;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color: var(--ink-primary);
+    background-color: var(--surface-paper);
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--surface-paper);
+    color: var(--ink-primary);
+    font-feature-settings: "kern" 1, "liga" 1;
+    overflow-wrap: break-word;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.fluid-display {
+  font-size: clamp(2.15rem, 4.3vw, 3.85rem);
+  line-height: 1.06;
+  letter-spacing: -0.015em;
+  font-weight: 400;
+}
+
+.fluid-heading {
+  font-size: clamp(1.65rem, 3.1vw, 2.75rem);
+  line-height: 1.1;
+  letter-spacing: -0.012em;
+  font-weight: 400;
+}
+
+.editorial-kicker {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.editorial-container {
+  width: 100%;
+  max-width: 1360px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 1.25rem;
+  padding-right: 1.25rem;
+}
+
+@media (min-width: 640px) {
+  .editorial-container {
+    padding-left: 2rem;
+    padding-right: 2rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .editorial-container {
+    padding-left: 3rem;
+    padding-right: 3rem;
+  }
+}
+
+.overflow-wrap-anywhere {
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

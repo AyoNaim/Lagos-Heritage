@@ -1,0 +1,6 @@
+{
+  "name": "Lagos Heritage College",
+  "description": "Integrated secondary school website, admissions workflow, student and guardian portal, and school administration platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
