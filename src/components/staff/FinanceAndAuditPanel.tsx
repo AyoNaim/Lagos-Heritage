@@ -250,7 +250,7 @@ export function FinanceAndAuditPanel({ mode, bootstrap, onRefreshPublic, onRefre
   const load = useCallback(async () => {
     try {
       if (mode === 'finance') {
-        const res = await apiFetch<FinanceOverviewData>('/api/admin/overview');
+        const res = await apiFetch<FinanceOverviewData>('/api/payments/admin/overview');
         setFinance(res);
         setAssignForm((prev) => ({
           ...prev,
