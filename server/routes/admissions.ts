@@ -45,7 +45,7 @@ async function enrichApplications(apps: Array<Record<string, unknown>>, includeP
            LEFT JOIN LATERAL (
              SELECT r.id, r.receipt_number FROM receipts r
              WHERE r.transaction_id = pt.id OR r.internal_ref = pt.internal_ref
-             ORDER BY r.created_at DESC LIMIT 1
+             ORDER BY r.issued_at DESC LIMIT 1
            ) rc ON TRUE
            WHERE pt.application_id = ANY($1::bigint[])
            ORDER BY pt.created_at DESC`,
@@ -64,7 +64,7 @@ async function enrichApplications(apps: Array<Record<string, unknown>>, includeP
              SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
            ) pa ON TRUE
            LEFT JOIN LATERAL (
-             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.issued_at DESC LIMIT 1
            ) rc ON TRUE
            WHERE inv.applicant_id = ANY($1::bigint[])
            ORDER BY inv.created_at DESC`,

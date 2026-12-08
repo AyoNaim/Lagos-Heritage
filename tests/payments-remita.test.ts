@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { db } from '../server/db/supabase.ts';
+import { createApp } from '../server/app.ts';
 import { resolveRemitaServerConfig } from '../server/providers/remita/remita-config.ts';
 import { normalizeRemitaStatusResponse } from '../server/providers/remita/remita-status.ts';
 import { validateGenerateRrrPayload, verifyWebhookSignature } from '../server/providers/remita/remita-validation.ts';
@@ -169,5 +171,77 @@ describe('Remita Payload & Webhook Signature Validation', () => {
 
     const forged = verifyWebhookSignature(payload, { 'x-remita-signature': 'deadbeef' }, secret, false);
     assert.equal(forged.authenticated, false);
+  });
+});
+
+describe('Admin Finance /api/payments/admin/overview Route', () => {
+  it('serves bursar overview without referencing non-existent receipts.created_at column', async () => {
+    process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/lagos_heritage_test';
+    const executedSql: string[] = [];
+
+    const queryOneMock = mock.method(db, 'queryOne', async (sql: string) => {
+      executedSql.push(sql);
+      if (sql.includes('FROM sessions')) {
+        return { user_id: 4, expires_at: new Date(Date.now() + 60_000).toISOString(), revoked: false };
+      }
+      if (sql.includes('FROM users WHERE id =')) {
+        return {
+          id: 4,
+          email: 'bursar@lagosheritage.edu.ng',
+          username: 'bursar',
+          full_name: 'School Bursar',
+          phone: null,
+          status: 'ACTIVE',
+        };
+      }
+      if (sql.includes('FROM school_settings')) {
+        return { allow_part_payment: true };
+      }
+      return null;
+    });
+
+    const queryMock = mock.method(db, 'query', async (sql: string) => {
+      executedSql.push(sql);
+      if (sql.includes('FROM roles r')) {
+        return [{ code: 'FINANCE_OFFICER' }];
+      }
+      if (sql.includes('FROM permissions p')) {
+        return [{ code: 'payment.read' }, { code: 'payment.reconcile' }, { code: 'finance.summary.read' }];
+      }
+      if (sql.includes('FROM user_permission_overrides')) {
+        return [];
+      }
+      if (sql.includes('FROM invoices inv')) {
+        assert.equal(sql.includes('r2.created_at'), false, 'invoices query must order receipts by issued_at');
+        assert.equal(sql.includes('r2.issued_at'), true);
+        return [{ id: 1, invoice_number: 'INV-2026-0001', total_amount: 185000, amount_paid: 185000 }];
+      }
+      return [];
+    });
+
+    const app = createApp({ ensureDbOnRequest: false });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address() as import('node:net').AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/payments/admin/overview`, {
+        headers: { Authorization: 'Bearer test-bursar-token' },
+      });
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as {
+        summary: { totalInvoiced: number; totalCollected: number };
+        invoices: unknown[];
+      };
+      assert.equal(body.summary.totalInvoiced, 185000);
+      assert.equal(body.summary.totalCollected, 185000);
+      assert.equal(body.invoices.length, 1);
+      assert.ok(executedSql.some((s) => s.includes('FROM invoices inv')));
+    } finally {
+      server.close();
+      queryOneMock.mock.restore();
+      queryMock.mock.restore();
+    }
   });
 });

@@ -72,7 +72,7 @@ paymentsRouter.get('/invoices', authenticateMiddleware, async (req: Authenticate
              SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
            ) pa ON TRUE
            LEFT JOIN LATERAL (
-             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.issued_at DESC LIMIT 1
            ) rc ON TRUE
            ORDER BY inv.created_at DESC LIMIT 100`
         )
@@ -88,7 +88,7 @@ paymentsRouter.get('/invoices', authenticateMiddleware, async (req: Authenticate
              SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
            ) pa ON TRUE
            LEFT JOIN LATERAL (
-             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+             SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.issued_at DESC LIMIT 1
            ) rc ON TRUE
            WHERE inv.payer_user_id = $1
               OR inv.applicant_id IN (SELECT id FROM admission_applications WHERE applicant_user_id = $1)
@@ -694,7 +694,7 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
   }
 
   try {
-    const [
+    const {
       configStatus,
       invoices,
       attempts,
@@ -708,9 +708,9 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
       classes,
       classArms,
       students,
-    ] = await Promise.all([
-      centralPaymentService.getSafeGatewayConfigStatus(),
-      db.query<Record<string, unknown>>(
+    } = await db.withConnection(async (session) => {
+      const configStatus = await centralPaymentService.getSafeGatewayConfigStatus();
+      const invoices = await session.query<Record<string, unknown>>(
         `SELECT inv.*, inv.subtotal::FLOAT8 as subtotal, inv.discount::FLOAT8 as discount,
                 inv.adjustment_amount::FLOAT8 as adjustment_amount, inv.total_amount::FLOAT8 as total_amount,
                 inv.amount_paid::FLOAT8 as amount_paid,
@@ -728,11 +728,11 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
            SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
          ) pa ON TRUE
          LEFT JOIN LATERAL (
-           SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+           SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.issued_at DESC LIMIT 1
          ) rc ON TRUE
          ORDER BY inv.created_at DESC LIMIT 120`
-      ),
-      db.query<Record<string, unknown>>(
+      );
+      const attempts = await session.query<Record<string, unknown>>(
         `SELECT pa.id, pa.invoice_id, pa.internal_transaction_reference, pa.remita_rrr,
                 pa.expected_amount::FLOAT8 as expected_amount, pa.status, pa.checkout_mode,
                 pa.gateway_status_code, pa.retry_count, pa.failure_reason, pa.initiated_at, pa.last_checked_at, pa.verified_at,
@@ -740,16 +740,16 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
          FROM payment_attempts pa
          LEFT JOIN invoices inv ON inv.id = pa.invoice_id
          ORDER BY pa.created_at DESC LIMIT 100`
-      ),
-      db.query<Record<string, unknown>>(
+      );
+      const verifiedPayments = await session.query<Record<string, unknown>>(
         `SELECT vp.*, vp.amount_received::FLOAT8 as amount_received,
                 inv.invoice_number, inv.payer_name, rc.id as receipt_id, rc.receipt_number
          FROM verified_payments vp
          LEFT JOIN invoices inv ON inv.id = vp.invoice_id
          LEFT JOIN receipts rc ON rc.verified_payment_id = vp.id
          ORDER BY vp.created_at DESC LIMIT 80`
-      ),
-      db.query<Record<string, unknown>>(
+      );
+      const adjustments = await session.query<Record<string, unknown>>(
         `SELECT ia.*, ia.previous_total::FLOAT8 as previous_total,
                 ia.adjustment_amount::FLOAT8 as adjustment_amount, ia.new_total::FLOAT8 as new_total,
                 inv.invoice_number, inv.payer_name, u.full_name as performed_by_name
@@ -757,33 +757,33 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
          JOIN invoices inv ON inv.id = ia.invoice_id
          LEFT JOIN users u ON u.id = ia.performed_by_user_id
          ORDER BY ia.created_at DESC LIMIT 60`
-      ),
-      db.query<Record<string, unknown>>(
+      );
+      const receipts = await session.query<Record<string, unknown>>(
         `SELECT rc.*, rc.amount::FLOAT8 as amount, inv.invoice_number
          FROM receipts rc
          LEFT JOIN invoices inv ON inv.id = rc.invoice_id
          ORDER BY rc.issued_at DESC LIMIT 80`
-      ),
-      db.query<Record<string, unknown>>(
+      );
+      const reconciliationRuns = await session.query<Record<string, unknown>>(
         `SELECT rr.*, u.full_name as actor_name
          FROM reconciliation_runs rr
          LEFT JOIN users u ON u.id = rr.actor_user_id
          ORDER BY rr.started_at DESC LIMIT 20`
-      ),
-      db.query('SELECT * FROM fee_categories WHERE is_active = TRUE ORDER BY id ASC'),
-      db.query('SELECT * FROM academic_sessions ORDER BY name DESC'),
-      db.query(
+      );
+      const feeCategories = await session.query('SELECT * FROM fee_categories WHERE is_active = TRUE ORDER BY id ASC');
+      const sessions = await session.query('SELECT * FROM academic_sessions ORDER BY name DESC');
+      const periods = await session.query(
         `SELECT ap.*, ac.name as session_name
          FROM academic_periods ap JOIN academic_sessions ac ON ac.id = ap.session_id
          ORDER BY ac.name DESC, ap.sequence_order ASC`
-      ),
-      db.query('SELECT * FROM classes ORDER BY level_order ASC'),
-      db.query(
+      );
+      const classes = await session.query('SELECT * FROM classes ORDER BY level_order ASC');
+      const classArms = await session.query(
         `SELECT ca.id, ca.arm_name, c.name as class_name
          FROM class_arms ca JOIN classes c ON c.id = ca.class_id
          ORDER BY c.level_order ASC, ca.arm_name ASC`
-      ),
-      db.query(
+      );
+      const students = await session.query(
         `SELECT s.id, s.admission_number, s.first_name, s.last_name, c.name as class_name, ca.arm_name
          FROM students s
          LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.academic_period_id = (SELECT id FROM academic_periods WHERE is_active = TRUE LIMIT 1)
@@ -791,8 +791,24 @@ paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: Authen
          LEFT JOIN classes c ON c.id = ca.class_id
          WHERE s.academic_status = 'ACTIVE'
          ORDER BY s.last_name ASC LIMIT 200`
-      ),
-    ]);
+      );
+
+      return {
+        configStatus,
+        invoices,
+        attempts,
+        verifiedPayments,
+        adjustments,
+        receipts,
+        reconciliationRuns,
+        feeCategories,
+        sessions,
+        periods,
+        classes,
+        classArms,
+        students,
+      };
+    });
 
     const totalInvoiced = invoices.reduce((sum, i) => sum + Number(i.total_amount || 0), 0);
     const totalCollected = invoices.reduce((sum, i) => sum + Number(i.amount_paid || 0), 0);

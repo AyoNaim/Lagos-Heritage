@@ -213,7 +213,7 @@ portalRouter.get('/context', authenticateMiddleware, async (req: AuthenticatedRe
                SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
              ) pa ON TRUE
              LEFT JOIN LATERAL (
-               SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+               SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.issued_at DESC LIMIT 1
              ) rc ON TRUE
              WHERE inv.student_id = $1
              ORDER BY inv.due_at ASC`,
@@ -226,7 +226,7 @@ portalRouter.get('/context', authenticateMiddleware, async (req: AuthenticatedRe
                     inv.invoice_number, inv.id as invoice_id, ap.name as period_name, ac.name as session_name
              FROM payment_transactions pt
              LEFT JOIN LATERAL (
-               SELECT id, receipt_number FROM receipts r WHERE r.transaction_id = pt.id OR r.internal_ref = pt.internal_ref ORDER BY r.created_at DESC LIMIT 1
+               SELECT id, receipt_number FROM receipts r WHERE r.transaction_id = pt.id OR r.internal_ref = pt.internal_ref ORDER BY r.issued_at DESC LIMIT 1
              ) rc ON TRUE
              LEFT JOIN payment_attempts pa ON pa.internal_transaction_reference = pt.internal_ref
              LEFT JOIN invoices inv ON inv.id = pa.invoice_id
