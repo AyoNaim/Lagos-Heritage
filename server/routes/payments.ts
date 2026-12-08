@@ -17,7 +17,7 @@ import {
   canDownloadTimetable,
   hasFinancialPrivilege,
 } from '../lib/authorization.ts';
-import { sendErrorResponse } from '../lib/errors.ts';
+import { AppError, sendErrorResponse } from '../lib/errors.ts';
 import {
   authenticateMiddleware,
   type AuthenticatedRequest,
@@ -26,6 +26,7 @@ import {
   writeAuditLog,
 } from '../lib/security.ts';
 import { remitaAdapter } from '../providers/remita/remita-adapter.ts';
+import { RemitaGatewayError } from '../providers/remita/remita-errors.ts';
 import { invoiceService } from '../services/payments/invoice-service.ts';
 import { paymentReconciliationService } from '../services/payments/payment-reconciliation.ts';
 import { centralPaymentService } from '../services/payments/payment-service.ts';
@@ -171,9 +172,10 @@ const initiateSchema = z.object({
   obligationId: positiveIntId.optional(),
   applicationId: positiveIntId.optional(),
   requestedAmount: z.coerce.number().positive().optional(),
+  payerPhone: z.string().trim().max(40).optional(),
 });
 
-paymentsRouter.post('/initiate', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+async function handleInitiatePayment(req: AuthenticatedRequest, res: import('express').Response) {
   const parsed = initiateSchema.safeParse(req.body);
   if (!parsed.success || (!parsed.data.invoiceId && !parsed.data.purposeType)) {
     const formatted = !parsed.success ? formatZodFieldErrors(parsed.error) : null;
@@ -187,6 +189,9 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
 
   const user = req.user!;
   const d = parsed.data;
+  let resolvedStudentId: number | null = null;
+  let resolvedApplicantId: number | null = d.applicationId ?? null;
+  let fallbackPhone = '';
 
   try {
     if (d.invoiceId) {
@@ -199,6 +204,8 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
         res.status(404).json({ error: 'Invoice not found.' });
         return;
       }
+      resolvedStudentId = inv.student_id !== null ? Number(inv.student_id) : null;
+      resolvedApplicantId = inv.applicant_id !== null ? Number(inv.applicant_id) : resolvedApplicantId;
       let allowed = false;
       if (inv.student_id !== null) {
         allowed = await canAccessStudent(user, Number(inv.student_id), { requireFinancial: true });
@@ -227,19 +234,44 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
         res.status(403).json({ error: 'You are not authorised to pay fees for this student.' });
         return;
       }
+      resolvedStudentId = Number(ob.student_id);
     } else {
       if (!d.applicationId) {
         res.status(400).json({ error: 'Application ID is required.' });
         return;
       }
-      const appRow = await db.queryOne<{ applicant_user_id: number }>(
-        'SELECT applicant_user_id FROM admission_applications WHERE id = $1',
+      const appRow = await db.queryOne<{ applicant_user_id: number; guardian_phone: string | null }>(
+        'SELECT applicant_user_id, guardian_phone FROM admission_applications WHERE id = $1',
         [d.applicationId]
       );
       if (!appRow || Number(appRow.applicant_user_id) !== user.id) {
         res.status(403).json({ error: 'You are not authorised to initiate payment for this application.' });
         return;
       }
+      fallbackPhone = (appRow.guardian_phone || '').trim();
+    }
+
+    // Resolve real customer phone without substituting fake dummy numbers
+    let payerPhone = (d.payerPhone || user.phone || fallbackPhone || '').trim();
+    if (!payerPhone && resolvedApplicantId !== null) {
+      const appContact = await db.queryOne<{ guardian_phone: string | null }>(
+        'SELECT guardian_phone FROM admission_applications WHERE id = $1',
+        [resolvedApplicantId]
+      );
+      payerPhone = (appContact?.guardian_phone || '').trim();
+    }
+    if (!payerPhone && resolvedStudentId !== null) {
+      const guardianContact = await db.queryOne<{ user_phone: string | null; alt_phone: string | null }>(
+        `SELECT u.phone as user_phone, g.alternate_phone as alt_phone
+         FROM student_guardians sg
+         JOIN guardians g ON g.id = sg.guardian_id
+         JOIN users u ON u.id = g.user_id
+         WHERE sg.student_id = $1 AND sg.verified_by_school = TRUE
+         ORDER BY sg.is_financial_contact DESC, sg.is_primary DESC, sg.id ASC
+         LIMIT 1`,
+        [resolvedStudentId]
+      );
+      payerPhone = (guardianContact?.user_phone || guardianContact?.alt_phone || '').trim();
     }
 
     const result = await centralPaymentService.initiatePayment({
@@ -250,14 +282,29 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
       initiatedByUserId: user.id,
       payerName: user.fullName,
       payerEmail: user.email || 'noreply@lagosheritage.edu.ng',
-      payerPhone: user.phone || '+2348000000000',
+      payerPhone,
       requestedAmount: d.requestedAmount,
     });
     res.status(201).json(result);
   } catch (err) {
+    if (err instanceof RemitaGatewayError) {
+      res.status(err.statusCode).json({
+        error: err.safeClientMessage,
+        code: err.code,
+        ...(err.diagnostics?.correlationId ? { correlationId: err.diagnostics.correlationId } : {}),
+      });
+      return;
+    }
+    if (err instanceof AppError) {
+      sendErrorResponse(res, err, req.requestId);
+      return;
+    }
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initiate payment.' });
   }
-});
+}
+
+paymentsRouter.post('/initiate', authenticateMiddleware, handleInitiatePayment);
+paymentsRouter.post('/initialize', authenticateMiddleware, handleInitiatePayment);
 
 const verifySchema = z.object({
   rrr: z.string().trim().min(4).max(40).optional(),

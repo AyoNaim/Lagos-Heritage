@@ -29,6 +29,7 @@ export interface ActiveRemitaPayment {
     email: string;
     firstName: string;
     lastName: string;
+    phoneNumber?: string;
     narration: string;
   } | null;
 }
@@ -125,7 +126,7 @@ export function RemitaCheckoutModal({ payment, onClose, onSettled }: RemitaCheck
     if (!payment.inlineConfig) return;
     setLoading(true);
     try {
-      const { scriptUrl, publicKey, transactionId, amount, email, firstName, lastName, narration } =
+      const { scriptUrl, publicKey, transactionId, amount, email, firstName, lastName, phoneNumber, narration } =
         payment.inlineConfig;
 
       await new Promise<void>((resolve, reject) => {
@@ -159,6 +160,7 @@ export function RemitaCheckoutModal({ payment, onClose, onSettled }: RemitaCheck
         firstName,
         lastName,
         email,
+        ...(phoneNumber ? { phoneNumber } : {}),
         amount,
         currency: payment.currency || 'NGN',
         narration,

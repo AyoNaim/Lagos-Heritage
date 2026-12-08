@@ -1,15 +1,110 @@
 import crypto from 'node:crypto';
 import type { ResolvedRemitaServerConfig } from './remita-config.ts';
+import {
+  createRemitaCorrelationId,
+  logRemitaDiagnostic,
+  RemitaGatewayError,
+  sanitizeRemitaMessage,
+} from './remita-errors.ts';
+import type { RemitaDiagnosticRecord, RemitaErrorCode } from './remita-types.ts';
+import { normalizeNigerianPhoneNumber } from './remita-validation.ts';
 
-export class RemitaHttpError extends Error {
-  readonly statusCode: number;
-  readonly isNetworkOrTimeout: boolean;
-
-  constructor(message: string, statusCode = 502, isNetworkOrTimeout = false) {
-    super(message);
+export class RemitaHttpError extends RemitaGatewayError {
+  constructor(
+    message: string,
+    statusCode = 502,
+    isNetworkOrTimeout = false,
+    code: RemitaErrorCode = isNetworkOrTimeout && statusCode === 504
+      ? 'REMITA_TIMEOUT'
+      : statusCode === 401 || statusCode === 403
+        ? 'REMITA_AUTHENTICATION_ERROR'
+        : statusCode === 400
+          ? 'REMITA_VALIDATION_ERROR'
+          : 'REMITA_RRR_GENERATION_FAILED',
+    diagnostics?: RemitaDiagnosticRecord
+  ) {
+    super(code, message, statusCode, {
+      isNetworkOrTimeout,
+      diagnostics,
+      safeClientMessage: message,
+    });
     this.name = 'RemitaHttpError';
-    this.statusCode = statusCode;
-    this.isNetworkOrTimeout = isNetworkOrTimeout;
+  }
+}
+
+export function classifyRemitaErrorPayload(
+  httpStatus: number,
+  parsed: Record<string, unknown>,
+  fallbackMessage: string
+): { code: RemitaErrorCode; statusCode: number; message: string } {
+  const remoteStatus = String(parsed.status || parsed.responseCode || '').trim().toUpperCase();
+  const remoteMsg = sanitizeRemitaMessage(
+    parsed.message || parsed.responseMsg || parsed.statusMessage || fallbackMessage
+  );
+  const lower = remoteMsg.toLowerCase();
+
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    remoteStatus === '05' ||
+    remoteStatus === '04' ||
+    lower.includes('not authorized') ||
+    lower.includes('unauthori') ||
+    lower.includes('authentication') ||
+    lower.includes('invalid public key') ||
+    lower.includes('invalid secret') ||
+    lower.includes('invalid key')
+  ) {
+    return {
+      code: 'REMITA_AUTHENTICATION_ERROR',
+      statusCode: 502,
+      message: `Remita rejected authentication for this merchant configuration (${remoteMsg || `HTTP ${httpStatus}`}). Verify REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are active for the configured environment.`,
+    };
+  }
+
+  if (
+    httpStatus === 400 ||
+    lower.includes('invalid phone') ||
+    lower.includes('phone number') ||
+    lower.includes('invalid email') ||
+    lower.includes('invalid amount') ||
+    lower.includes('validation') ||
+    lower.includes('required')
+  ) {
+    return {
+      code: 'REMITA_VALIDATION_ERROR',
+      statusCode: 400,
+      message: remoteMsg || 'Remita rejected the submitted customer or payment details.',
+    };
+  }
+
+  return {
+    code: 'REMITA_RRR_GENERATION_FAILED',
+    statusCode: httpStatus >= 500 ? 502 : 502,
+    message: remoteMsg || fallbackMessage,
+  };
+}
+
+function parseRemitaResponseText(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  if (!trimmed) return {};
+
+  // Strip JSONP wrapper if returned by legacy endpoints, e.g. jsonp({...}) or cb({...});
+  const jsonpMatch = /^[a-zA-Z_$][\w$]*\(([\s\S]*)\);?$/.exec(trimmed);
+  const candidate = jsonpMatch ? jsonpMatch[1].trim() : trimmed;
+  const parsed = JSON.parse(candidate) as unknown;
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Remita response JSON root is not an object.');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function safeEndpointPath(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).pathname;
+  } catch {
+    return rawUrl;
   }
 }
 
@@ -19,9 +114,10 @@ export class RemitaClient {
   private buildBillingGatewayHeaders(): Record<string, string> {
     if (!this.config.publicKey || !this.config.secretKey) {
       throw new RemitaHttpError(
-        'REMITA_MISSING_CREDENTIALS: REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are required on the server.',
+        'REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are required on the server.',
         503,
-        false
+        false,
+        'REMITA_CONFIGURATION_ERROR'
       );
     }
     return {
@@ -34,8 +130,14 @@ export class RemitaClient {
 
   private async requestJson(
     url: string,
-    init: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string }
+    init: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string },
+    meta?: { productFlow: string; internalTransactionReference?: string }
   ): Promise<Record<string, unknown>> {
+    const correlationId = createRemitaCorrelationId();
+    const startedAt = Date.now();
+    const endpointPath = safeEndpointPath(url);
+    const productFlow = meta?.productFlow || this.config.profile;
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
 
@@ -47,44 +149,115 @@ export class RemitaClient {
         signal: controller.signal,
       });
 
+      const durationMs = Date.now() - startedAt;
       const rawText = await res.text();
       let parsed: Record<string, unknown> = {};
 
-      // Remita jsonp wrappers can occasionally arrive in legacy endpoints; strip safely if present
-      const trimmed = rawText.trim();
-      const jsonText = trimmed.startsWith('jsonp(') && trimmed.endsWith(')')
-        ? trimmed.slice(6, -1)
-        : trimmed;
-
       try {
-        parsed = jsonText ? (JSON.parse(jsonText) as Record<string, unknown>) : {};
+        parsed = parseRemitaResponseText(rawText);
       } catch {
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow,
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: res.status || null,
+          durationMs,
+          internalTransactionReference: meta?.internalTransactionReference,
+          sanitizedResponse: sanitizeRemitaMessage(rawText),
+        };
+        logRemitaDiagnostic('error', 'unexpected_non_json', diag, 'REMITA_UNEXPECTED_RESPONSE');
         throw new RemitaHttpError(
-          `Unexpected non-JSON response from Remita (${res.status}).`,
-          res.status || 502,
-          false
+          `Unexpected non-JSON response from Remita (${res.status || 'no status'}).`,
+          502,
+          false,
+          'REMITA_UNEXPECTED_RESPONSE',
+          diag
         );
       }
 
       if (!res.ok) {
-        const remoteMsg = String(parsed.message || parsed.responseMsg || `Remita returned HTTP ${res.status}`);
-        throw new RemitaHttpError(remoteMsg, res.status, res.status >= 500);
+        const classified = classifyRemitaErrorPayload(
+          res.status,
+          parsed,
+          `Remita returned HTTP ${res.status}`
+        );
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow,
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: res.status,
+          durationMs,
+          internalTransactionReference: meta?.internalTransactionReference,
+          sanitizedResponse: sanitizeRemitaMessage(
+            parsed.message || parsed.responseMsg || JSON.stringify(parsed)
+          ),
+        };
+        logRemitaDiagnostic('warn', 'upstream_error', diag, classified.code);
+        throw new RemitaHttpError(
+          classified.message,
+          classified.statusCode,
+          res.status >= 500,
+          classified.code,
+          diag
+        );
       }
+
+      logRemitaDiagnostic('info', 'request_ok', {
+        correlationId,
+        productFlow,
+        environment: this.config.environment,
+        endpointPath,
+        httpStatus: res.status,
+        durationMs,
+        internalTransactionReference: meta?.internalTransactionReference,
+      });
 
       return parsed;
     } catch (err) {
-      if (err instanceof RemitaHttpError) throw err;
+      if (err instanceof RemitaGatewayError) throw err;
+
+      const durationMs = Date.now() - startedAt;
       if (err instanceof Error && err.name === 'AbortError') {
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow,
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: 504,
+          durationMs,
+          internalTransactionReference: meta?.internalTransactionReference,
+          sanitizedResponse: `Timed out after ${this.config.timeoutMs}ms`,
+        };
+        logRemitaDiagnostic('error', 'timeout', diag, 'REMITA_TIMEOUT');
         throw new RemitaHttpError(
           `Remita gateway timed out after ${this.config.timeoutMs}ms.`,
           504,
-          true
+          true,
+          'REMITA_TIMEOUT',
+          diag
         );
       }
+
+      const networkMsg = sanitizeRemitaMessage(err instanceof Error ? err.message : 'Remita network failure.');
+      const diag: RemitaDiagnosticRecord = {
+        correlationId,
+        productFlow,
+        environment: this.config.environment,
+        endpointPath,
+        httpStatus: null,
+        durationMs,
+        internalTransactionReference: meta?.internalTransactionReference,
+        sanitizedResponse: networkMsg,
+      };
+      logRemitaDiagnostic('error', 'network_failure', diag, 'REMITA_RRR_GENERATION_FAILED');
       throw new RemitaHttpError(
-        err instanceof Error ? `Remita network error: ${err.message}` : 'Remita network failure.',
+        `Unable to reach Remita gateway: ${networkMsg}`,
         503,
-        true
+        true,
+        'REMITA_RRR_GENERATION_FAILED',
+        diag
       );
     } finally {
       clearTimeout(timer);
@@ -93,60 +266,91 @@ export class RemitaClient {
 
   async billingGetBillers(): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/billers`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: this.buildBillingGatewayHeaders(),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: this.buildBillingGatewayHeaders(),
+      },
+      { productFlow: 'BILLING_GATEWAY' }
+    );
   }
 
   async billingGetServiceTypes(billerId: string): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/servicetypes/${encodeURIComponent(billerId)}`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: this.buildBillingGatewayHeaders(),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: this.buildBillingGatewayHeaders(),
+      },
+      { productFlow: 'BILLING_GATEWAY' }
+    );
   }
 
   async billingGetCustomFields(serviceTypeId: string): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/servicetypes/${encodeURIComponent(serviceTypeId)}`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: this.buildBillingGatewayHeaders(),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: this.buildBillingGatewayHeaders(),
+      },
+      { productFlow: 'BILLING_GATEWAY' }
+    );
   }
 
   async billingValidateRequest(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/validate`;
-    return this.requestJson(url, {
-      method: 'POST',
-      headers: this.buildBillingGatewayHeaders(),
-      body: JSON.stringify(payload),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'POST',
+        headers: this.buildBillingGatewayHeaders(),
+        body: JSON.stringify(payload),
+      },
+      { productFlow: 'BILLING_GATEWAY' }
+    );
   }
 
   async billingGenerateRRR(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/generate`;
-    return this.requestJson(url, {
-      method: 'POST',
-      headers: this.buildBillingGatewayHeaders(),
-      body: JSON.stringify(payload),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'POST',
+        headers: this.buildBillingGatewayHeaders(),
+        body: JSON.stringify(payload),
+      },
+      {
+        productFlow: 'BILLING_GATEWAY',
+        internalTransactionReference: String(payload.orderId || ''),
+      }
+    );
   }
 
   async billingGetRRRDetails(rrr: string): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/rrr/details/${encodeURIComponent(rrr)}`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: this.buildBillingGatewayHeaders(),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: this.buildBillingGatewayHeaders(),
+      },
+      { productFlow: 'BILLING_GATEWAY' }
+    );
   }
 
   async billingPaymentStatus(rrrOrOrderId: string): Promise<Record<string, unknown>> {
     const url = `${this.config.billingBaseUrl}/bgatesvc/billing/payment/status/${encodeURIComponent(rrrOrOrderId)}`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: this.buildBillingGatewayHeaders(),
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: this.buildBillingGatewayHeaders(),
+      },
+      { productFlow: 'BILLING_GATEWAY', internalTransactionReference: rrrOrOrderId }
+    );
   }
 
   private getCheckoutBaseUrl(): string {
@@ -169,36 +373,58 @@ export class RemitaClient {
     narration: string;
   }): Promise<Record<string, unknown>> {
     if (!this.config.publicKey) {
-      throw new RemitaHttpError('REMITA_PUBLIC_KEY is required for Remita Checkout pre-request.', 503, false);
+      throw new RemitaHttpError(
+        'REMITA_PUBLIC_KEY is required for Remita Checkout pre-request.',
+        503,
+        false,
+        'REMITA_CONFIGURATION_ERROR'
+      );
     }
+
+    const normalizedPhone = normalizeNigerianPhoneNumber(payload.phoneNumber);
     const url = `${this.getCheckoutBaseUrl()}/payment/pre`;
-    return this.requestJson(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        publicKey: this.config.publicKey,
+    return this.requestJson(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          publicKey: this.config.publicKey,
+        },
+        body: JSON.stringify({
+          useRRR: false,
+          firstName: payload.firstName,
+          lastName: payload.lastName,
+          email: payload.email,
+          phoneNumber: normalizedPhone,
+          currency: payload.currency || 'NGN',
+          narration: payload.narration,
+          amount: Number(payload.amount),
+          paymentIdentifier: payload.transactionId,
+          tokenize: false,
+        }),
       },
-      body: JSON.stringify({
-        useRRR: false,
-        firstName: payload.firstName,
-        lastName: payload.lastName,
-        email: payload.email,
-        phoneNumber: payload.phoneNumber || '08000000000',
-        currency: payload.currency || 'NGN',
-        narration: payload.narration,
-        amount: Number(payload.amount),
-        paymentIdentifier: payload.transactionId,
-        tokenize: false,
-      }),
-    });
+      {
+        productFlow: 'REMITA_CHECKOUT',
+        internalTransactionReference: payload.transactionId,
+      }
+    );
   }
 
   async checkoutVerifyTransaction(paymentIdentifierOrRrr: string): Promise<Record<string, unknown>> {
     if (!this.config.publicKey) {
-      throw new RemitaHttpError('REMITA_PUBLIC_KEY is required for Remita Checkout verification.', 503, false);
+      throw new RemitaHttpError(
+        'REMITA_PUBLIC_KEY is required for Remita Checkout verification.',
+        503,
+        false,
+        'REMITA_CONFIGURATION_ERROR'
+      );
     }
+    const correlationId = createRemitaCorrelationId();
+    const startedAt = Date.now();
     const url = `${this.getCheckoutBaseUrl()}/payment/verify/${encodeURIComponent(paymentIdentifierOrRrr)}`;
+    const endpointPath = safeEndpointPath(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
 
@@ -212,15 +438,33 @@ export class RemitaClient {
         signal: controller.signal,
       });
 
+      const durationMs = Date.now() - startedAt;
       const rawText = await res.text();
       let parsed: Record<string, unknown> = {};
       try {
-        parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+        parsed = parseRemitaResponseText(rawText);
       } catch {
-        throw new RemitaHttpError(`Unexpected non-JSON response from Remita Checkout verify (${res.status}).`, res.status || 502, false);
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow: 'REMITA_CHECKOUT_VERIFY',
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: res.status || null,
+          durationMs,
+          internalTransactionReference: paymentIdentifierOrRrr,
+          sanitizedResponse: sanitizeRemitaMessage(rawText),
+        };
+        logRemitaDiagnostic('error', 'verify_unexpected_non_json', diag, 'REMITA_UNEXPECTED_RESPONSE');
+        throw new RemitaHttpError(
+          `Unexpected non-JSON response from Remita Checkout verify (${res.status || 'no status'}).`,
+          502,
+          false,
+          'REMITA_UNEXPECTED_RESPONSE',
+          diag
+        );
       }
 
-      // Before the payer launches or submits a payment channel on Remita Checkout,
+      // Before the payer submits a payment channel on Remita Checkout,
       // /payment/verify/{id} returns 400 { status: "99", message: "Invalid Payment Identifier" }.
       // Map that cleanly to a 021 PENDING state rather than failing verification with 400.
       if (res.status === 400 && String(parsed.status || '') === '99') {
@@ -235,20 +479,58 @@ export class RemitaClient {
       }
 
       if (!res.ok) {
-        const remoteMsg = String(parsed.message || parsed.responseMsg || `Remita returned HTTP ${res.status}`);
-        throw new RemitaHttpError(remoteMsg, res.status, res.status >= 500);
+        const classified = classifyRemitaErrorPayload(
+          res.status,
+          parsed,
+          `Remita returned HTTP ${res.status}`
+        );
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow: 'REMITA_CHECKOUT_VERIFY',
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: res.status,
+          durationMs,
+          internalTransactionReference: paymentIdentifierOrRrr,
+          sanitizedResponse: classified.message,
+        };
+        logRemitaDiagnostic('warn', 'verify_upstream_error', diag, classified.code);
+        throw new RemitaHttpError(
+          classified.message,
+          classified.statusCode,
+          res.status >= 500,
+          classified.code,
+          diag
+        );
       }
 
       return parsed;
     } catch (err) {
-      if (err instanceof RemitaHttpError) throw err;
+      if (err instanceof RemitaGatewayError) throw err;
+      const durationMs = Date.now() - startedAt;
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new RemitaHttpError(`Remita gateway timed out after ${this.config.timeoutMs}ms.`, 504, true);
+        const diag: RemitaDiagnosticRecord = {
+          correlationId,
+          productFlow: 'REMITA_CHECKOUT_VERIFY',
+          environment: this.config.environment,
+          endpointPath,
+          httpStatus: 504,
+          durationMs,
+          internalTransactionReference: paymentIdentifierOrRrr,
+        };
+        throw new RemitaHttpError(
+          `Remita gateway timed out after ${this.config.timeoutMs}ms.`,
+          504,
+          true,
+          'REMITA_TIMEOUT',
+          diag
+        );
       }
       throw new RemitaHttpError(
         err instanceof Error ? `Remita network error: ${err.message}` : 'Remita network failure.',
         503,
-        true
+        true,
+        'REMITA_RRR_GENERATION_FAILED'
       );
     } finally {
       clearTimeout(timer);
@@ -265,102 +547,68 @@ export class RemitaClient {
     narration: string;
   }): Promise<Record<string, unknown>> {
     if (!this.config.publicKey) {
-      throw new RemitaHttpError('REMITA_PUBLIC_KEY is required for Remita Inline pre_request.', 503, false);
+      throw new RemitaHttpError(
+        'REMITA_PUBLIC_KEY is required for Remita Inline pre_request.',
+        503,
+        false,
+        'REMITA_CONFIGURATION_ERROR'
+      );
     }
     const url = `${this.config.inlineApiBaseUrl}/pre_request`;
-    return this.requestJson(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        publicKey: this.config.publicKey,
-        transactionId: payload.transactionId,
+    return this.requestJson(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          publicKey: this.config.publicKey,
+          transactionId: payload.transactionId,
+        },
+        body: JSON.stringify({
+          id: payload.transactionId,
+          key: this.config.publicKey,
+          transactionId: payload.transactionId,
+          customerId: payload.email,
+          firstName: payload.firstName,
+          lastName: payload.lastName,
+          email: payload.email,
+          amount: payload.amount,
+          currency: payload.currency,
+          narration: payload.narration,
+        }),
       },
-      body: JSON.stringify({
-        id: payload.transactionId,
-        key: this.config.publicKey,
-        transactionId: payload.transactionId,
-        customerId: payload.email,
-        firstName: payload.firstName,
-        lastName: payload.lastName,
-        email: payload.email,
-        amount: payload.amount,
-        currency: payload.currency,
-        narration: payload.narration,
-      }),
-    });
-  }
-
-  async connectInitiatePayment(payload: {
-    orderId: string;
-    amount: string;
-    currency: string;
-    payerName: string;
-    payerEmail: string;
-    payerPhone: string;
-    description: string;
-  }): Promise<Record<string, unknown>> {
-    if (!this.config.secretKey) {
-      throw new RemitaHttpError('REMITA_SECRET_KEY is required for Connect Gateway initiation.', 503, false);
-    }
-    const [firstName = payload.payerName, ...restNames] = payload.payerName.trim().split(/\s+/);
-    const lastName = restNames.join(' ') || 'Parent';
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      secretKey: this.config.secretKey,
-    };
-    const body = JSON.stringify({
-      firstName,
-      lastName,
-      email: payload.payerEmail,
-      phoneNumber: payload.payerPhone,
-      paymentIdentifier: payload.orderId,
-      currency: payload.currency,
-      narration: payload.description,
-      amount: Number(payload.amount),
-      orderId: payload.orderId,
-      transactionId: payload.orderId,
-      clientReference: payload.orderId,
-      payerName: payload.payerName,
-      payerEmail: payload.payerEmail,
-      payerPhone: payload.payerPhone,
-      description: payload.description,
-    });
-
-    const candidatePaths = ['/payment/charge', '/payment-engine/payment/initiate', '/payment/initiate'];
-    let lastError: unknown = null;
-    for (const path of candidatePaths) {
-      try {
-        return await this.requestJson(`${this.config.connectBaseUrl}${path}`, {
-          method: 'POST',
-          headers,
-          body,
-        });
-      } catch (err) {
-        lastError = err;
-        if (err instanceof RemitaHttpError && err.statusCode !== 404 && err.statusCode !== 405 && err.statusCode !== 401) {
-          throw err;
-        }
+      {
+        productFlow: 'REMITA_INLINE_V1',
+        internalTransactionReference: payload.transactionId,
       }
-    }
-    throw lastError instanceof Error
-      ? lastError
-      : new RemitaHttpError('Connect Gateway initiation endpoint unavailable.', 502, false);
+    );
   }
 
   async inlineVerifyTransaction(transactionId: string): Promise<Record<string, unknown>> {
     if (!this.config.secretKey) {
-      throw new RemitaHttpError('REMITA_SECRET_KEY is required for Connect Gateway verification.', 503, false);
+      throw new RemitaHttpError(
+        'REMITA_SECRET_KEY is required for Remita Inline verification.',
+        503,
+        false,
+        'REMITA_CONFIGURATION_ERROR'
+      );
     }
     const url = `${this.config.connectBaseUrl}/payment-engine/payment/merchant/verify/${encodeURIComponent(transactionId)}`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        secretKey: this.config.secretKey,
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          secretKey: this.config.secretKey,
+        },
       },
-    });
+      {
+        productFlow: 'REMITA_INLINE_V1_VERIFY',
+        internalTransactionReference: transactionId,
+      }
+    );
   }
 
   async eChannelInitPayment(payload: {
@@ -378,14 +626,21 @@ export class RemitaClient {
       .digest('hex');
 
     const url = `${this.config.eChannelBaseUrl}/exapp/api/v1/send/api/echannelsvc/merchant/api/paymentinit`;
-    return this.requestJson(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `remitaConsumerKey=${this.config.merchantId},remitaConsumerToken=${apiHash}`,
+    return this.requestJson(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `remitaConsumerKey=${this.config.merchantId},remitaConsumerToken=${apiHash}`,
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      {
+        productFlow: 'MERCHANT_ECHANNEL',
+        internalTransactionReference: payload.orderId,
+      }
+    );
   }
 
   async eChannelStatusCheck(rrr: string): Promise<Record<string, unknown>> {
@@ -394,9 +649,16 @@ export class RemitaClient {
       .update(`${rrr}${this.config.apiKey}${this.config.merchantId}`)
       .digest('hex');
     const url = `${this.config.eChannelBaseUrl}/ecomm/${encodeURIComponent(this.config.merchantId)}/${encodeURIComponent(rrr)}/${apiHash}/status.reg`;
-    return this.requestJson(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    return this.requestJson(
+      url,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      {
+        productFlow: 'MERCHANT_ECHANNEL_VERIFY',
+        internalTransactionReference: rrr,
+      }
+    );
   }
 }

@@ -1,7 +1,9 @@
 import { db, runInTransaction } from '../../db/supabase.ts';
 import { writeAuditLog } from '../../lib/security.ts';
 import { remitaAdapter } from '../../providers/remita/remita-adapter.ts';
+import { sanitizeRemitaMessage } from '../../providers/remita/remita-errors.ts';
 import type { RemitaSafeConfigStatus } from '../../providers/remita/remita-types.ts';
+import { normalizeNigerianPhoneNumber } from '../../providers/remita/remita-validation.ts';
 import { invoiceService } from './invoice-service.ts';
 import {
   generateInternalTransactionReference,
@@ -126,6 +128,9 @@ export class CentralPaymentService {
       }
     }
 
+    // Validate & normalize Nigerian phone number BEFORE reusing/persisting attempts or contacting Remita
+    const normalizedPhone = normalizeNigerianPhoneNumber(params.payerPhone);
+
     // 3. Check for existing valid UNPAID / non-expired RRR on this invoice for the same amount (RRR Reuse Rule)
     const reusableAttempt = await db.queryOne<Record<string, unknown>>(
       `SELECT pa.*, pa.transaction_id
@@ -174,6 +179,7 @@ export class CentralPaymentService {
               email: params.payerEmail,
               firstName,
               lastName,
+              phoneNumber: normalizedPhone,
               narration: invoice.description,
             }
           : null,
@@ -242,11 +248,13 @@ export class CentralPaymentService {
         currency: 'NGN',
         payerName: params.payerName || invoice.payerName,
         payerEmail: params.payerEmail,
-        payerPhone: params.payerPhone,
+        payerPhone: normalizedPhone,
         description: invoice.description,
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Unable to generate Remita RRR.';
+      const errMsg = sanitizeRemitaMessage(
+        err instanceof Error ? err.message : 'Unable to generate Remita RRR.'
+      );
       await runInTransaction(async (tx) => {
         await tx.execute(
           `UPDATE payment_attempts
@@ -351,6 +359,7 @@ export class CentralPaymentService {
             email: params.payerEmail,
             firstName,
             lastName,
+            phoneNumber: normalizedPhone,
             narration: invoice.description,
           }
         : null,

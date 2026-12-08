@@ -1,3 +1,4 @@
+import { RemitaGatewayError } from './remita-errors.ts';
 import type {
   RemitaEnvironment,
   RemitaIntegrationProfile,
@@ -24,6 +25,76 @@ export interface ResolvedRemitaServerConfig {
   webhookSecret: string;
   demoSimulationEnabled: boolean;
   timeoutMs: number;
+  configError?: string;
+}
+
+export function detectRemitaConfigMismatch(cfg: Pick<ResolvedRemitaServerConfig, 'environment' | 'profile' | 'publicKey' | 'secretKey' | 'configError'>): string | null {
+  if (cfg.configError) return cfg.configError;
+
+  const isPublicTest = /^pk_test_/i.test(cfg.publicKey);
+  const isPublicLive = /^pk_live_/i.test(cfg.publicKey);
+  const isSecretTest = /^sk_test_/i.test(cfg.secretKey);
+  const isSecretLive = /^sk_live_/i.test(cfg.secretKey);
+
+  if ((isPublicTest && isSecretLive) || (isPublicLive && isSecretTest)) {
+    return 'REMITA_PUBLIC_KEY and REMITA_SECRET_KEY belong to different Remita environments (test vs live).';
+  }
+
+  if (cfg.environment === 'LIVE' && (isPublicTest || isSecretTest)) {
+    return 'Test keys (pk_test_/sk_test_) cannot be used when REMITA_ENVIRONMENT is LIVE.';
+  }
+
+  if (cfg.environment === 'DEMO' && (isPublicLive || isSecretLive)) {
+    return 'Live keys (pk_live_/sk_live_) cannot be used when REMITA_ENVIRONMENT is DEMO.';
+  }
+
+  return null;
+}
+
+export function validateRemitaServerConfig(cfg: ResolvedRemitaServerConfig): void {
+  const mismatch = detectRemitaConfigMismatch(cfg);
+  if (mismatch) {
+    throw new RemitaGatewayError('REMITA_CONFIGURATION_ERROR', mismatch, 503);
+  }
+
+  if (cfg.profile === 'INLINE_CONNECT') {
+    if (!cfg.publicKey || !cfg.secretKey) {
+      throw new RemitaGatewayError(
+        'REMITA_CONFIGURATION_ERROR',
+        'REMITA_PUBLIC_KEY and REMITA_SECRET_KEY must both be configured on the server for Remita payment initiation.',
+        503
+      );
+    }
+    return;
+  }
+
+  if (cfg.profile === 'BILLING_GATEWAY') {
+    if (!cfg.publicKey || !cfg.secretKey) {
+      throw new RemitaGatewayError(
+        'REMITA_CONFIGURATION_ERROR',
+        'REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are required in server environment secrets.',
+        503
+      );
+    }
+    if (!cfg.billId && !cfg.serviceTypeId) {
+      throw new RemitaGatewayError(
+        'REMITA_CONFIGURATION_ERROR',
+        'Remita Billing Gateway requires REMITA_BILL_ID or REMITA_SERVICE_TYPE_ID.',
+        503
+      );
+    }
+    return;
+  }
+
+  if (cfg.profile === 'MERCHANT_ECHANNEL') {
+    if (!cfg.merchantId || !cfg.apiKey || !cfg.serviceTypeId) {
+      throw new RemitaGatewayError(
+        'REMITA_CONFIGURATION_ERROR',
+        'REMITA_MERCHANT_ID, REMITA_SERVICE_TYPE_ID, and REMITA_API_KEY are required for Classic E-Channels.',
+        503
+      );
+    }
+  }
 }
 
 export function resolveRemitaServerConfig(
@@ -40,23 +111,24 @@ export function resolveRemitaServerConfig(
   const apiKey = (process.env.REMITA_API_KEY || '').trim();
   const webhookSecret = (process.env.REMITA_WEBHOOK_SECRET || '').trim();
 
-  const isConnectLiveKey = /^pk_live_/i.test(publicKey);
-  const isConnectTestKey = /^pk_test_/i.test(publicKey);
-  const isConnectCheckoutKey = isConnectLiveKey || isConnectTestKey;
+  const isConnectLiveKey = /^pk_live_/i.test(publicKey) || /^sk_live_/i.test(secretKey);
+  const isConnectCheckoutKey = /^pk_(test|live)_/i.test(publicKey);
 
-  const rawEnv = String(
-    process.env.REMITA_ENVIRONMENT ||
-      (process.env.REMITA_MODE === 'live'
-        ? 'LIVE'
-        : isConnectLiveKey
-          ? 'LIVE'
-          : 'DEMO')
-  )
-    .trim()
-    .toUpperCase();
+  const explicitEnv = String(process.env.REMITA_ENVIRONMENT || '').trim().toUpperCase();
+  let configError: string | undefined;
+  let environment: RemitaEnvironment;
 
-  // Never silently fall back to LIVE when DEMO/test config is requested
-  const environment: RemitaEnvironment = rawEnv === 'LIVE' ? 'LIVE' : 'DEMO';
+  if (explicitEnv) {
+    if (explicitEnv !== 'DEMO' && explicitEnv !== 'LIVE') {
+      configError = `Invalid REMITA_ENVIRONMENT "${explicitEnv}". Expected DEMO or LIVE.`;
+      environment = 'DEMO';
+    } else {
+      environment = explicitEnv;
+    }
+  } else {
+    const rawMode = String(process.env.REMITA_MODE || '').trim().toLowerCase();
+    environment = rawMode === 'live' || isConnectLiveKey ? 'LIVE' : 'DEMO';
+  }
 
   const rawProfile = String(process.env.REMITA_INTEGRATION_PROFILE || '')
     .trim()
@@ -73,7 +145,9 @@ export function resolveRemitaServerConfig(
   } else if (merchantId && apiKey && serviceTypeId && !publicKey && !secretKey) {
     profile = 'MERCHANT_ECHANNEL';
   } else if (publicKey && secretKey && !billId && !serviceTypeId) {
-    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect/Checkout APIs
+    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Checkout / Inline
+    profile = 'INLINE_CONNECT';
+  } else if ((publicKey || secretKey) && !billId && !serviceTypeId) {
     profile = 'INLINE_CONNECT';
   }
 
@@ -141,6 +215,7 @@ export function resolveRemitaServerConfig(
     webhookSecret,
     demoSimulationEnabled,
     timeoutMs: 12_000,
+    ...(configError ? { configError } : {}),
   };
 }
 
@@ -149,6 +224,10 @@ export function getSafeRemitaConfigStatus(
 ): RemitaSafeConfigStatus {
   const cfg = resolveRemitaServerConfig(schoolAcceptsPartPayment);
   const missing: string[] = [];
+  const mismatch = detectRemitaConfigMismatch(cfg);
+  if (mismatch) {
+    missing.push(mismatch);
+  }
 
   if (cfg.profile === 'BILLING_GATEWAY') {
     if (!cfg.publicKey) missing.push('REMITA_PUBLIC_KEY');
@@ -169,14 +248,15 @@ export function getSafeRemitaConfigStatus(
   const hasMerchantCreds = Boolean(cfg.merchantId && cfg.apiKey && cfg.serviceTypeId);
 
   const canGenerateLiveOrDemoGateway =
-    (cfg.profile === 'BILLING_GATEWAY' && Boolean(cfg.publicKey && cfg.secretKey && hasBillerOrService)) ||
-    (cfg.profile === 'INLINE_CONNECT' && Boolean(cfg.publicKey && cfg.secretKey)) ||
-    (cfg.profile === 'MERCHANT_ECHANNEL' && hasMerchantCreds) ||
-    cfg.demoSimulationEnabled;
+    !mismatch &&
+    ((cfg.profile === 'BILLING_GATEWAY' && Boolean(cfg.publicKey && cfg.secretKey && hasBillerOrService)) ||
+      (cfg.profile === 'INLINE_CONNECT' && Boolean(cfg.publicKey && cfg.secretKey)) ||
+      (cfg.profile === 'MERCHANT_ECHANNEL' && hasMerchantCreds) ||
+      cfg.demoSimulationEnabled);
 
   // Never expose secretKey, apiKey, webhookSecret, or merchantId to the client
   const publicKeyForInline =
-    cfg.profile === 'INLINE_CONNECT' && cfg.publicKey ? cfg.publicKey : null;
+    !mismatch && cfg.profile === 'INLINE_CONNECT' && cfg.publicKey ? cfg.publicKey : null;
 
   return {
     environment: cfg.environment,

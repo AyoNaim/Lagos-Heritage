@@ -13,6 +13,25 @@ export type NormalizedRemitaStatus =
   | 'EXPIRED'
   | 'VERIFICATION_UNAVAILABLE';
 
+export type RemitaErrorCode =
+  | 'REMITA_CONFIGURATION_ERROR'
+  | 'REMITA_AUTHENTICATION_ERROR'
+  | 'REMITA_VALIDATION_ERROR'
+  | 'REMITA_RRR_GENERATION_FAILED'
+  | 'REMITA_TIMEOUT'
+  | 'REMITA_UNEXPECTED_RESPONSE';
+
+export interface RemitaDiagnosticRecord {
+  correlationId: string;
+  productFlow: string;
+  environment: RemitaEnvironment;
+  endpointPath: string;
+  httpStatus: number | null;
+  durationMs: number;
+  internalTransactionReference?: string;
+  sanitizedResponse?: string;
+}
+
 export interface RemitaSafeConfigStatus {
   environment: RemitaEnvironment;
   profile: RemitaIntegrationProfile;

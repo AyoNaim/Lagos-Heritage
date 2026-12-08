@@ -105,6 +105,7 @@ export interface InitiatePaymentOutput {
     email: string;
     firstName: string;
     lastName: string;
+    phoneNumber?: string;
     narration: string;
   } | null;
 }
