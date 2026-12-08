@@ -264,11 +264,19 @@ export async function generateInvoicePdf(invoiceId: number): Promise<Buffer> {
   );
   if (!inv) throw new Error('Invoice not found.');
 
-  const activeAttempt = await db.queryOne<{ remita_rrr: string | null; internal_transaction_reference: string; status: string }>(
-    `SELECT remita_rrr, internal_transaction_reference, status
-     FROM payment_attempts
-     WHERE invoice_id = $1 AND remita_rrr IS NOT NULL
-     ORDER BY created_at DESC LIMIT 1`,
+  const activeAttempt = await db.queryOne<{
+    remita_rrr: string | null;
+    internal_transaction_reference: string;
+    status: string;
+  }>(
+    `SELECT COALESCE(pa.remita_rrr, pt.rrr) as remita_rrr,
+            pa.internal_transaction_reference,
+            pa.status
+     FROM payment_attempts pa
+     LEFT JOIN payment_transactions pt ON pt.id = pa.transaction_id
+     WHERE pa.invoice_id = $1
+     ORDER BY (COALESCE(pa.remita_rrr, pt.rrr) IS NOT NULL) DESC, pa.created_at DESC
+     LIMIT 1`,
     [invoiceId]
   );
 
@@ -300,6 +308,9 @@ export async function generateInvoicePdf(invoiceId: number): Promise<Buffer> {
       ['Issue Date (UTC)', String(inv.issued_at).slice(0, 10)],
       ['Due Date (UTC)', String(inv.due_at).slice(0, 10)],
       ['Active Remita RRR', activeAttempt?.remita_rrr ? `${activeAttempt.remita_rrr} (${activeAttempt.status})` : 'Not generated yet'],
+      ...(activeAttempt?.internal_transaction_reference
+        ? [['Transaction Reference', `${activeAttempt.internal_transaction_reference} (${activeAttempt.status})`] as [string, string]]
+        : []),
     ];
 
     let y = doc.y + 4;

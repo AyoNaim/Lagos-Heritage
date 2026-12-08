@@ -20,6 +20,28 @@ function formatKoboToNairaString(amountKobo: number): string {
   return (amountKobo / 100).toFixed(2);
 }
 
+function extractRrrFromRaw(raw: Record<string, unknown> | null | undefined): string {
+  if (!raw || typeof raw !== 'object') return '';
+  const dataField = raw.data && typeof raw.data === 'object' ? (raw.data as Record<string, unknown>) : null;
+  const respData = raw.responseData;
+  const respObj =
+    Array.isArray(respData) && respData[0] && typeof respData[0] === 'object'
+      ? (respData[0] as Record<string, unknown>)
+      : respData && typeof respData === 'object' && !Array.isArray(respData)
+        ? (respData as Record<string, unknown>)
+        : null;
+
+  return String(
+    respObj?.RRR ||
+      respObj?.rrr ||
+      dataField?.RRR ||
+      dataField?.rrr ||
+      raw.RRR ||
+      raw.rrr ||
+      ''
+  ).trim();
+}
+
 export class RemitaAdapter {
   private readonly overrideConfig?: ResolvedRemitaServerConfig;
 
@@ -109,16 +131,16 @@ export class RemitaAdapter {
       };
 
       const raw = await client.billingGenerateRRR(payload);
-      const dataObj =
-        raw.responseData && typeof raw.responseData === 'object'
-          ? (raw.responseData as Record<string, unknown>)
-          : raw;
-      const rrr = String(dataObj.RRR || dataObj.rrr || raw.RRR || raw.rrr || '').trim();
+      const rrr = extractRrrFromRaw(raw);
       if (!rrr) {
         throw new Error(
           `Remita Billing Gateway did not return an RRR (${String(raw.responseMsg || raw.message || 'Unknown error')}).`
         );
       }
+      const dataObj =
+        raw.responseData && typeof raw.responseData === 'object'
+          ? (raw.responseData as Record<string, unknown>)
+          : raw;
       return {
         ok: true,
         rrr,
@@ -130,7 +152,7 @@ export class RemitaAdapter {
       };
     }
 
-    // 2. Inline Connect Gateway (Uses Public Key for widget launch + Secret Key for verify)
+    // 2. Inline Connect Gateway (Uses Public Key + Secret Key only)
     if (cfg.profile === 'INLINE_CONNECT') {
       if ((!cfg.publicKey || !cfg.secretKey) && cfg.demoSimulationEnabled) {
         return this.createDemoSandboxRrr(request, defaultExpiry);
@@ -140,15 +162,145 @@ export class RemitaAdapter {
           'REMITA_NOT_CONFIGURED: Missing REMITA_PUBLIC_KEY or REMITA_SECRET_KEY for Remita Inline Connect.'
         );
       }
-      return {
-        ok: true,
-        rrr: null,
-        providerTransactionId: request.internalTransactionReference,
-        checkoutMode: `REMITA_INLINE_${cfg.environment}`,
-        expiresAt: defaultExpiry,
-        message: 'Ready for Remita Inline checkout. Payment confirmation requires server-side verification.',
-        rawPayload: { profile: 'INLINE_CONNECT', environment: cfg.environment },
-      };
+
+      const diagnostics: string[] = [];
+      const [firstName = request.payerName, ...restNames] = request.payerName.trim().split(/\s+/);
+      const lastName = restNames.join(' ') || 'Parent';
+
+      // 2a. Primary: Remita Inline Pre-Request API (returns real 12-digit RRR for Inline Public Keys)
+      try {
+        const inlineRaw = await client.inlinePreRequest({
+          transactionId: request.internalTransactionReference,
+          amount: amountNairaStr,
+          currency: request.currency,
+          firstName,
+          lastName,
+          email: request.payerEmail,
+          narration: request.description,
+        });
+        const inlineRrr = extractRrrFromRaw(inlineRaw);
+        if (inlineRrr) {
+          const respArr = Array.isArray(inlineRaw.responseData)
+            ? (inlineRaw.responseData[0] as Record<string, unknown> | undefined)
+            : undefined;
+          return {
+            ok: true,
+            rrr: inlineRrr,
+            providerTransactionId: String(
+              respArr?.sessionId || request.internalTransactionReference
+            ),
+            checkoutMode: `REMITA_INLINE_${cfg.environment}`,
+            expiresAt: defaultExpiry,
+            message: 'Remita Retrieval Reference (RRR) generated via Remita Inline.',
+            rawPayload: inlineRaw,
+          };
+        }
+        diagnostics.push(
+          `inlinePreRequest: ${String(inlineRaw.responseMsg || inlineRaw.message || 'No RRR returned')}`
+        );
+      } catch (err) {
+        diagnostics.push(`inlinePreRequest: ${err instanceof Error ? err.message : 'Failed'}`);
+      }
+
+      // 2b. Secondary: Remita Connect Gateway initiation (for pk_*/sk_* Connect Gateway keys)
+      try {
+        const connectRaw = await client.connectInitiatePayment({
+          orderId: request.internalTransactionReference,
+          amount: amountNairaStr,
+          currency: request.currency,
+          payerName: request.payerName,
+          payerEmail: request.payerEmail,
+          payerPhone: request.payerPhone,
+          description: request.description,
+        });
+        const connectRrr = extractRrrFromRaw(connectRaw);
+        if (connectRrr) {
+          return {
+            ok: true,
+            rrr: connectRrr,
+            providerTransactionId: String(
+              (connectRaw.data as Record<string, unknown> | undefined)?.paymentIdentifier ||
+                connectRaw.transactionId ||
+                request.internalTransactionReference
+            ),
+            checkoutMode: `REMITA_CONNECT_${cfg.environment}`,
+            expiresAt: defaultExpiry,
+            message: 'Remita Retrieval Reference (RRR) generated via Connect Gateway.',
+            rawPayload: connectRaw,
+          };
+        }
+        diagnostics.push(
+          `connectInitiate: ${String(connectRaw.message || connectRaw.responseMsg || 'No RRR returned')}`
+        );
+      } catch (err) {
+        diagnostics.push(`connectInitiate: ${err instanceof Error ? err.message : 'Failed'}`);
+      }
+
+      // 2c. Tertiary: Billing Gateway auto-discovery if merchant biller/serviceType exists without env REMITA_BILL_ID
+      try {
+        const billersRaw = await client.billingGetBillers();
+        const billerList = Array.isArray(billersRaw.responseData)
+          ? (billersRaw.responseData as Array<Record<string, unknown>>)
+          : Array.isArray(billersRaw.data)
+            ? (billersRaw.data as Array<Record<string, unknown>>)
+            : [];
+        const chosenBillerId =
+          cfg.billerId || String(billerList[0]?.billerId || billerList[0]?.id || '').trim();
+        if (chosenBillerId) {
+          const stRaw = await client.billingGetServiceTypes(chosenBillerId);
+          const stList = Array.isArray(stRaw.responseData)
+            ? (stRaw.responseData as Array<Record<string, unknown>>)
+            : Array.isArray(stRaw.data)
+              ? (stRaw.data as Array<Record<string, unknown>>)
+              : [];
+          const pickedService =
+            stList.find((st) => st.fixedPrice !== true) || stList[0];
+          const discoveredServiceId = String(
+            pickedService?.id || pickedService?.billPaymentProductId || pickedService?.serviceTypeId || ''
+          ).trim();
+          if (discoveredServiceId) {
+            const billRaw = await client.billingGenerateRRR({
+              billId: discoveredServiceId,
+              serviceTypeId: discoveredServiceId,
+              amount: amountNairaStr,
+              orderId: request.internalTransactionReference,
+              payerName: request.payerName,
+              payerEmail: request.payerEmail,
+              payerPhone: request.payerPhone,
+              description: request.description,
+              currency: request.currency,
+              customFields: request.customFields || [
+                { name: 'Invoice Number', value: request.invoiceNumber },
+              ],
+            });
+            const billRrr = extractRrrFromRaw(billRaw);
+            if (billRrr) {
+              return {
+                ok: true,
+                rrr: billRrr,
+                providerTransactionId: request.internalTransactionReference,
+                checkoutMode: `REMITA_BILLING_${cfg.environment}`,
+                expiresAt: defaultExpiry,
+                message: 'Remita Retrieval Reference (RRR) generated via Billing Gateway.',
+                rawPayload: billRaw,
+              };
+            }
+          }
+        }
+        diagnostics.push(
+          `billingAutoDiscover: ${String(billersRaw.responseMsg || billersRaw.message || 'No service type discovered')}`
+        );
+      } catch (err) {
+        diagnostics.push(`billingAutoDiscover: ${err instanceof Error ? err.message : 'Failed'}`);
+      }
+
+      if (cfg.demoSimulationEnabled) {
+        return this.createDemoSandboxRrr(request, defaultExpiry);
+      }
+
+      throw new Error(
+        `REMITA_RRR_GENERATION_FAILED: Remita did not return an RRR for ${cfg.environment} (${diagnostics.join(' | ')}). Ensure REMITA_PUBLIC_KEY and REMITA_SECRET_KEY belong to an active Remita ${cfg.environment} Inline/Connect merchant profile (or set REMITA_BILL_ID / REMITA_SERVICE_TYPE_ID).`
+      );
     }
 
     // 3. Classic Merchant E-Channels
@@ -343,13 +495,20 @@ export class RemitaAdapter {
         try {
           raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
         } catch (primaryErr) {
-          if (
-            primaryErr instanceof RemitaHttpError &&
-            !primaryErr.isNetworkOrTimeout &&
-            params.rrr &&
-            params.rrr !== params.internalTransactionReference
-          ) {
-            raw = await client.inlineVerifyTransaction(params.rrr);
+          if (primaryErr instanceof RemitaHttpError && !primaryErr.isNetworkOrTimeout) {
+            if (params.rrr && params.rrr !== params.internalTransactionReference) {
+              try {
+                raw = await client.inlineVerifyTransaction(params.rrr);
+              } catch (rrrErr) {
+                if (rrrErr instanceof RemitaHttpError && !rrrErr.isNetworkOrTimeout) {
+                  raw = await client.billingPaymentStatus(params.rrr);
+                } else {
+                  throw rrrErr;
+                }
+              }
+            } else {
+              raw = await client.billingPaymentStatus(params.rrr || params.internalTransactionReference);
+            }
           } else {
             throw primaryErr;
           }

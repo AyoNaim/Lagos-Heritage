@@ -149,6 +149,94 @@ export class RemitaClient {
     });
   }
 
+  async inlinePreRequest(payload: {
+    transactionId: string;
+    amount: string;
+    currency: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    narration: string;
+  }): Promise<Record<string, unknown>> {
+    if (!this.config.publicKey) {
+      throw new RemitaHttpError('REMITA_PUBLIC_KEY is required for Remita Inline pre_request.', 503, false);
+    }
+    const url = `${this.config.inlineApiBaseUrl}/pre_request`;
+    return this.requestJson(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        publicKey: this.config.publicKey,
+        transactionId: payload.transactionId,
+      },
+      body: JSON.stringify({
+        id: payload.transactionId,
+        key: this.config.publicKey,
+        transactionId: payload.transactionId,
+        customerId: payload.email,
+        firstName: payload.firstName,
+        lastName: payload.lastName,
+        email: payload.email,
+        amount: payload.amount,
+        currency: payload.currency,
+        narration: payload.narration,
+      }),
+    });
+  }
+
+  async connectInitiatePayment(payload: {
+    orderId: string;
+    amount: string;
+    currency: string;
+    payerName: string;
+    payerEmail: string;
+    payerPhone: string;
+    description: string;
+  }): Promise<Record<string, unknown>> {
+    if (!this.config.secretKey) {
+      throw new RemitaHttpError('REMITA_SECRET_KEY is required for Connect Gateway initiation.', 503, false);
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      secretKey: this.config.secretKey,
+      ...(this.config.publicKey ? { publicKey: this.config.publicKey } : {}),
+    };
+    const body = JSON.stringify({
+      amount: Number(payload.amount),
+      currency: payload.currency,
+      orderId: payload.orderId,
+      transactionId: payload.orderId,
+      clientReference: payload.orderId,
+      payerName: payload.payerName,
+      payerEmail: payload.payerEmail,
+      payerPhone: payload.payerPhone,
+      description: payload.description,
+      narration: payload.description,
+    });
+
+    const candidatePaths = ['/payment-engine/payment/initiate', '/payment/initiate'];
+    let lastError: unknown = null;
+    for (const path of candidatePaths) {
+      try {
+        return await this.requestJson(`${this.config.connectBaseUrl}${path}`, {
+          method: 'POST',
+          headers,
+          body,
+        });
+      } catch (err) {
+        lastError = err;
+        if (err instanceof RemitaHttpError && err.statusCode !== 404 && err.statusCode !== 405) {
+          throw err;
+        }
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new RemitaHttpError('Connect Gateway initiation endpoint unavailable.', 502, false);
+  }
+
   async inlineVerifyTransaction(transactionId: string): Promise<Record<string, unknown>> {
     if (!this.config.secretKey) {
       throw new RemitaHttpError('REMITA_SECRET_KEY is required for Connect Gateway verification.', 503, false);

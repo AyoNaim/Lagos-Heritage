@@ -43,8 +43,9 @@ describe('Remita Gateway Config & Production Safety', () => {
       profile: 'BILLING_GATEWAY',
       isProductionNode: true,
       billingBaseUrl: 'https://login.remita.net/remita/exapp/api/v1/send/api',
-      connectBaseUrl: 'https://login.remita.net/remita/services/connect-gateway/api/v1',
+      connectBaseUrl: 'https://api-gateway.remita.net/services/connect-gateway/api/v1',
       eChannelBaseUrl: 'https://login.remita.net/remita',
+      inlineApiBaseUrl: 'https://login.remita.net/payment/v1',
       inlineScriptUrl: 'https://login.remita.net/payment/v1/remita-pay-inline.bundle.js',
       publicKey: 'pk_live_123',
       secretKey: 'sk_live_123',
@@ -83,6 +84,149 @@ describe('Remita Gateway Config & Production Safety', () => {
 
     const cfg = resolveRemitaServerConfig();
     assert.equal(cfg.profile, 'INLINE_CONNECT');
+    assert.equal(cfg.billingBaseUrl, 'https://demo.remita.net/remita/exapp/api/v1/send/api');
+    assert.equal(cfg.connectBaseUrl, 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1');
+    assert.equal(cfg.inlineApiBaseUrl, 'https://demo.remita.net/payment/v1');
+  });
+
+  it('generates a real RRR in INLINE_CONNECT mode via inline pre_request or Connect Gateway fallback', async () => {
+    const adapter = new RemitaAdapter({
+      environment: 'DEMO',
+      profile: 'INLINE_CONNECT',
+      isProductionNode: true,
+      billingBaseUrl: 'https://demo.remita.net/remita/exapp/api/v1/send/api',
+      connectBaseUrl: 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1',
+      eChannelBaseUrl: 'https://demo.remita.net/remita',
+      inlineApiBaseUrl: 'https://demo.remita.net/payment/v1',
+      inlineScriptUrl: 'https://demo.remita.net/payment/v1/remita-pay-inline.bundle.js',
+      publicKey: 'QzAwMDAyNzEyNTl8MTEwNjE4NjF8OTlkMmJkNDk3',
+      secretKey: 'sk_test_only_two_keys',
+      billerId: '',
+      billId: '',
+      serviceTypeId: '',
+      merchantId: '',
+      apiKey: '',
+      webhookSecret: '',
+      demoSimulationEnabled: false,
+      timeoutMs: 1000,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/payment/v1/pre_request')) {
+        return new Response(
+          JSON.stringify({
+            responseCode: '00',
+            responseMsg: 'Successful',
+            responseData: [{ rrr: '121524109968', sessionId: 'SES-123' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const res = await adapter.generatePaymentReference({
+        internalTransactionReference: 'LHC-TX-2026-INLINE-01',
+        invoiceNumber: 'INV-2026-ADM-001',
+        amountKobo: 1500000,
+        currency: 'NGN',
+        payerName: 'John Doe',
+        payerEmail: 'student@heritage.edu.ng',
+        payerPhone: '+2348030001111',
+        description: 'Admission Application Fee',
+      });
+      assert.equal(res.rrr, '121524109968');
+      assert.equal(res.checkoutMode, 'REMITA_INLINE_DEMO');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('falls back to Connect Gateway RRR generation when pre_request rejects pk_test_ key and fails closed if Remita rejects all', async () => {
+    const adapter = new RemitaAdapter({
+      environment: 'DEMO',
+      profile: 'INLINE_CONNECT',
+      isProductionNode: true,
+      billingBaseUrl: 'https://demo.remita.net/remita/exapp/api/v1/send/api',
+      connectBaseUrl: 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1',
+      eChannelBaseUrl: 'https://demo.remita.net/remita',
+      inlineApiBaseUrl: 'https://demo.remita.net/payment/v1',
+      inlineScriptUrl: 'https://demo.remita.net/payment/v1/remita-pay-inline.bundle.js',
+      publicKey: 'pk_test_example',
+      secretKey: 'sk_test_example',
+      billerId: '',
+      billId: '',
+      serviceTypeId: '',
+      merchantId: '',
+      apiKey: '',
+      webhookSecret: '',
+      demoSimulationEnabled: false,
+      timeoutMs: 1000,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/payment/v1/pre_request')) {
+        return new Response(
+          JSON.stringify({ responseCode: '04', responseMsg: 'AUTHENTICATION_ERROR', responseData: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/payment-engine/payment/initiate')) {
+        return new Response(
+          JSON.stringify({
+            status: '00',
+            message: 'RRR generated',
+            data: { rrr: '220799679350', paymentIdentifier: 'PAY-999' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const res = await adapter.generatePaymentReference({
+        internalTransactionReference: 'LHC-TX-2026-CONNECT-02',
+        invoiceNumber: 'INV-2026-ADM-002',
+        amountKobo: 1500000,
+        currency: 'NGN',
+        payerName: 'John Doe',
+        payerEmail: 'student@heritage.edu.ng',
+        payerPhone: '+2348030001111',
+        description: 'Admission Application Fee',
+      });
+      assert.equal(res.rrr, '220799679350');
+      assert.equal(res.checkoutMode, 'REMITA_CONNECT_DEMO');
+
+      // Now simulate all endpoints rejecting credentials
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ responseCode: '04', responseMsg: 'AUTHENTICATION_ERROR' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      await assert.rejects(
+        () =>
+          adapter.generatePaymentReference({
+            internalTransactionReference: 'LHC-TX-2026-FAIL-03',
+            invoiceNumber: 'INV-2026-ADM-003',
+            amountKobo: 1500000,
+            currency: 'NGN',
+            payerName: 'John Doe',
+            payerEmail: 'student@heritage.edu.ng',
+            payerPhone: '+2348030001111',
+            description: 'Admission Application Fee',
+          }),
+        /REMITA_RRR_GENERATION_FAILED/
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

@@ -11,6 +11,7 @@ export interface ResolvedRemitaServerConfig {
   billingBaseUrl: string;
   connectBaseUrl: string;
   eChannelBaseUrl: string;
+  inlineApiBaseUrl: string;
   inlineScriptUrl: string;
   publicKey: string;
   secretKey: string;
@@ -63,7 +64,7 @@ export function resolveRemitaServerConfig(
   } else if (merchantId && apiKey && serviceTypeId && !publicKey && !secretKey) {
     profile = 'MERCHANT_ECHANNEL';
   } else if (publicKey && secretKey && !billId && !serviceTypeId) {
-    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect verify API
+    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect Gateway APIs
     profile = 'INLINE_CONNECT';
   }
 
@@ -81,22 +82,24 @@ export function resolveRemitaServerConfig(
   const billingBaseUrl =
     environment === 'LIVE'
       ? 'https://login.remita.net/remita/exapp/api/v1/send/api'
-      : 'https://remitademo.net/remita/exapp/api/v1/send/api';
+      : 'https://demo.remita.net/remita/exapp/api/v1/send/api';
 
   const connectBaseUrl =
     environment === 'LIVE'
-      ? 'https://login.remita.net/remita/services/connect-gateway/api/v1'
-      : 'https://demo.remita.net/remita/services/connect-gateway/api/v1';
+      ? 'https://api-gateway.remita.net/services/connect-gateway/api/v1'
+      : 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1';
 
   const eChannelBaseUrl =
     environment === 'LIVE'
       ? 'https://login.remita.net/remita'
-      : 'https://remitademo.net/remita';
+      : 'https://demo.remita.net/remita';
 
-  const inlineScriptUrl =
+  const inlineApiBaseUrl =
     environment === 'LIVE'
-      ? 'https://login.remita.net/payment/v1/remita-pay-inline.bundle.js'
-      : 'https://demo.remita.net/payment/v1/remita-pay-inline.bundle.js';
+      ? 'https://login.remita.net/payment/v1'
+      : 'https://demo.remita.net/payment/v1';
+
+  const inlineScriptUrl = `${inlineApiBaseUrl}/remita-pay-inline.bundle.js`;
 
   void schoolAcceptsPartPayment;
 
@@ -107,6 +110,7 @@ export function resolveRemitaServerConfig(
     billingBaseUrl,
     connectBaseUrl,
     eChannelBaseUrl,
+    inlineApiBaseUrl,
     inlineScriptUrl,
     publicKey,
     secretKey,
