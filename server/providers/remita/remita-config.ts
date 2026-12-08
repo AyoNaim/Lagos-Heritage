@@ -10,6 +10,7 @@ export interface ResolvedRemitaServerConfig {
   isProductionNode: boolean;
   billingBaseUrl: string;
   connectBaseUrl: string;
+  checkoutApiBaseUrl?: string;
   eChannelBaseUrl: string;
   inlineApiBaseUrl: string;
   inlineScriptUrl: string;
@@ -30,16 +31,6 @@ export function resolveRemitaServerConfig(
 ): ResolvedRemitaServerConfig {
   const isProductionNode = process.env.NODE_ENV === 'production';
 
-  const rawEnv = String(
-    process.env.REMITA_ENVIRONMENT ||
-      (process.env.REMITA_MODE === 'live' ? 'LIVE' : 'DEMO')
-  )
-    .trim()
-    .toUpperCase();
-
-  // Never silently fall back to LIVE when DEMO/test config is requested
-  const environment: RemitaEnvironment = rawEnv === 'LIVE' ? 'LIVE' : 'DEMO';
-
   const publicKey = (process.env.REMITA_PUBLIC_KEY || '').trim();
   const secretKey = (process.env.REMITA_SECRET_KEY || '').trim();
   const billerId = (process.env.REMITA_BILLER_ID || '').trim();
@@ -48,6 +39,24 @@ export function resolveRemitaServerConfig(
   const merchantId = (process.env.REMITA_MERCHANT_ID || '').trim();
   const apiKey = (process.env.REMITA_API_KEY || '').trim();
   const webhookSecret = (process.env.REMITA_WEBHOOK_SECRET || '').trim();
+
+  const isConnectLiveKey = /^pk_live_/i.test(publicKey);
+  const isConnectTestKey = /^pk_test_/i.test(publicKey);
+  const isConnectCheckoutKey = isConnectLiveKey || isConnectTestKey;
+
+  const rawEnv = String(
+    process.env.REMITA_ENVIRONMENT ||
+      (process.env.REMITA_MODE === 'live'
+        ? 'LIVE'
+        : isConnectLiveKey
+          ? 'LIVE'
+          : 'DEMO')
+  )
+    .trim()
+    .toUpperCase();
+
+  // Never silently fall back to LIVE when DEMO/test config is requested
+  const environment: RemitaEnvironment = rawEnv === 'LIVE' ? 'LIVE' : 'DEMO';
 
   const rawProfile = String(process.env.REMITA_INTEGRATION_PROFILE || '')
     .trim()
@@ -64,7 +73,7 @@ export function resolveRemitaServerConfig(
   } else if (merchantId && apiKey && serviceTypeId && !publicKey && !secretKey) {
     profile = 'MERCHANT_ECHANNEL';
   } else if (publicKey && secretKey && !billId && !serviceTypeId) {
-    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect Gateway APIs
+    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect/Checkout APIs
     profile = 'INLINE_CONNECT';
   }
 
@@ -86,8 +95,13 @@ export function resolveRemitaServerConfig(
 
   const connectBaseUrl =
     environment === 'LIVE'
-      ? 'https://api-gateway.remita.net/services/connect-gateway/api/v1'
+      ? 'https://api-remitacenta-login.remita.net/services/connect-gateway/api/v1'
       : 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1';
+
+  const checkoutApiBaseUrl =
+    environment === 'LIVE'
+      ? 'https://api-checkout.remita.net/api/v1'
+      : 'https://api-checkout.remitademo.net/api/v1';
 
   const eChannelBaseUrl =
     environment === 'LIVE'
@@ -99,7 +113,11 @@ export function resolveRemitaServerConfig(
       ? 'https://login.remita.net/payment/v1'
       : 'https://demo.remita.net/payment/v1';
 
-  const inlineScriptUrl = `${inlineApiBaseUrl}/remita-pay-inline.bundle.js`;
+  const inlineScriptUrl = isConnectCheckoutKey
+    ? environment === 'LIVE'
+      ? 'https://js.remita.net/js/payment-checkout.js'
+      : 'https://js.remitademo.net/js/payment-checkout.js'
+    : `${inlineApiBaseUrl}/remita-pay-inline.bundle.js`;
 
   void schoolAcceptsPartPayment;
 
@@ -109,6 +127,7 @@ export function resolveRemitaServerConfig(
     isProductionNode,
     billingBaseUrl,
     connectBaseUrl,
+    checkoutApiBaseUrl,
     eChannelBaseUrl,
     inlineApiBaseUrl,
     inlineScriptUrl,

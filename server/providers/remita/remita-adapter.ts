@@ -34,10 +34,14 @@ function extractRrrFromRaw(raw: Record<string, unknown> | null | undefined): str
   return String(
     respObj?.RRR ||
       respObj?.rrr ||
+      respObj?.rrrNumber ||
       dataField?.RRR ||
       dataField?.rrr ||
+      dataField?.rrrNumber ||
+      dataField?.RRRNumber ||
       raw.RRR ||
       raw.rrr ||
+      raw.rrrNumber ||
       ''
   ).trim();
 }
@@ -166,43 +170,95 @@ export class RemitaAdapter {
       const diagnostics: string[] = [];
       const [firstName = request.payerName, ...restNames] = request.payerName.trim().split(/\s+/);
       const lastName = restNames.join(' ') || 'Parent';
+      const isConnectCheckoutKey = /^pk_(test|live)_/i.test(cfg.publicKey);
 
-      // 2a. Primary: Remita Inline Pre-Request API (returns real 12-digit RRR for Inline Public Keys)
-      try {
-        const inlineRaw = await client.inlinePreRequest({
-          transactionId: request.internalTransactionReference,
-          amount: amountNairaStr,
-          currency: request.currency,
-          firstName,
-          lastName,
-          email: request.payerEmail,
-          narration: request.description,
-        });
-        const inlineRrr = extractRrrFromRaw(inlineRaw);
-        if (inlineRrr) {
-          const respArr = Array.isArray(inlineRaw.responseData)
-            ? (inlineRaw.responseData[0] as Record<string, unknown> | undefined)
-            : undefined;
-          return {
-            ok: true,
-            rrr: inlineRrr,
-            providerTransactionId: String(
-              respArr?.sessionId || request.internalTransactionReference
-            ),
-            checkoutMode: `REMITA_INLINE_${cfg.environment}`,
-            expiresAt: defaultExpiry,
-            message: 'Remita Retrieval Reference (RRR) generated via Remita Inline.',
-            rawPayload: inlineRaw,
-          };
+      const tryCheckoutPre = async (): Promise<RemitaGenerateRrrResult | null> => {
+        try {
+          const checkoutRaw = await client.checkoutPreRequest({
+            transactionId: request.internalTransactionReference,
+            amount: amountNairaStr,
+            currency: request.currency,
+            firstName,
+            lastName,
+            email: request.payerEmail,
+            phoneNumber: request.payerPhone,
+            narration: request.description,
+          });
+          const checkoutRrr = extractRrrFromRaw(checkoutRaw);
+          if (checkoutRrr) {
+            const dataField =
+              checkoutRaw.data && typeof checkoutRaw.data === 'object'
+                ? (checkoutRaw.data as Record<string, unknown>)
+                : undefined;
+            return {
+              ok: true,
+              rrr: checkoutRrr,
+              providerTransactionId: String(
+                dataField?.paymentIdentifier || request.internalTransactionReference
+              ),
+              checkoutMode: `REMITA_CHECKOUT_${cfg.environment}`,
+              expiresAt: defaultExpiry,
+              message: 'Remita Retrieval Reference (RRR) generated via Remita Checkout.',
+              rawPayload: checkoutRaw,
+            };
+          }
+          diagnostics.push(
+            `checkoutPre: ${String(checkoutRaw.message || checkoutRaw.responseMsg || 'No RRR returned')}`
+          );
+        } catch (err) {
+          diagnostics.push(`checkoutPre: ${err instanceof Error ? err.message : 'Failed'}`);
         }
-        diagnostics.push(
-          `inlinePreRequest: ${String(inlineRaw.responseMsg || inlineRaw.message || 'No RRR returned')}`
-        );
-      } catch (err) {
-        diagnostics.push(`inlinePreRequest: ${err instanceof Error ? err.message : 'Failed'}`);
+        return null;
+      };
+
+      const tryInlinePre = async (): Promise<RemitaGenerateRrrResult | null> => {
+        try {
+          const inlineRaw = await client.inlinePreRequest({
+            transactionId: request.internalTransactionReference,
+            amount: amountNairaStr,
+            currency: request.currency,
+            firstName,
+            lastName,
+            email: request.payerEmail,
+            narration: request.description,
+          });
+          const inlineRrr = extractRrrFromRaw(inlineRaw);
+          if (inlineRrr) {
+            const respArr = Array.isArray(inlineRaw.responseData)
+              ? (inlineRaw.responseData[0] as Record<string, unknown> | undefined)
+              : undefined;
+            return {
+              ok: true,
+              rrr: inlineRrr,
+              providerTransactionId: String(
+                respArr?.sessionId || request.internalTransactionReference
+              ),
+              checkoutMode: `REMITA_INLINE_${cfg.environment}`,
+              expiresAt: defaultExpiry,
+              message: 'Remita Retrieval Reference (RRR) generated via Remita Inline.',
+              rawPayload: inlineRaw,
+            };
+          }
+          diagnostics.push(
+            `inlinePreRequest: ${String(inlineRaw.responseMsg || inlineRaw.message || 'No RRR returned')}`
+          );
+        } catch (err) {
+          diagnostics.push(`inlinePreRequest: ${err instanceof Error ? err.message : 'Failed'}`);
+        }
+        return null;
+      };
+
+      if (isConnectCheckoutKey) {
+        const checkoutRes = await tryCheckoutPre();
+        if (checkoutRes) return checkoutRes;
+      } else {
+        const inlineRes = await tryInlinePre();
+        if (inlineRes) return inlineRes;
+        const checkoutFallback = await tryCheckoutPre();
+        if (checkoutFallback) return checkoutFallback;
       }
 
-      // 2b. Secondary: Remita Connect Gateway initiation (for pk_*/sk_* Connect Gateway keys)
+      // Secondary: Remita Connect Gateway initiation (for pk_*/sk_* Connect Gateway keys)
       try {
         const connectRaw = await client.connectInitiatePayment({
           orderId: request.internalTransactionReference,
@@ -492,25 +548,42 @@ export class RemitaAdapter {
         const lookupKey = params.rrr || params.internalTransactionReference;
         raw = await client.billingPaymentStatus(lookupKey);
       } else if (cfg.profile === 'INLINE_CONNECT') {
-        try {
-          raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
-        } catch (primaryErr) {
-          if (primaryErr instanceof RemitaHttpError && !primaryErr.isNetworkOrTimeout) {
-            if (params.rrr && params.rrr !== params.internalTransactionReference) {
-              try {
-                raw = await client.inlineVerifyTransaction(params.rrr);
-              } catch (rrrErr) {
-                if (rrrErr instanceof RemitaHttpError && !rrrErr.isNetworkOrTimeout) {
-                  raw = await client.billingPaymentStatus(params.rrr);
-                } else {
-                  throw rrrErr;
+        const isConnectCheckoutKey = /^pk_(test|live)_/i.test(cfg.publicKey);
+        if (isConnectCheckoutKey) {
+          try {
+            raw = await client.checkoutVerifyTransaction(params.internalTransactionReference);
+          } catch (checkoutErr) {
+            if (checkoutErr instanceof RemitaHttpError && !checkoutErr.isNetworkOrTimeout) {
+              raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
+            } else {
+              throw checkoutErr;
+            }
+          }
+        } else {
+          try {
+            raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
+          } catch (primaryErr) {
+            if (primaryErr instanceof RemitaHttpError && !primaryErr.isNetworkOrTimeout) {
+              if (params.rrr && params.rrr !== params.internalTransactionReference) {
+                try {
+                  raw = await client.inlineVerifyTransaction(params.rrr);
+                } catch (rrrErr) {
+                  if (rrrErr instanceof RemitaHttpError && !rrrErr.isNetworkOrTimeout) {
+                    try {
+                      raw = await client.checkoutVerifyTransaction(params.internalTransactionReference);
+                    } catch {
+                      raw = await client.billingPaymentStatus(params.rrr);
+                    }
+                  } else {
+                    throw rrrErr;
+                  }
                 }
+              } else {
+                raw = await client.billingPaymentStatus(params.rrr || params.internalTransactionReference);
               }
             } else {
-              raw = await client.billingPaymentStatus(params.rrr || params.internalTransactionReference);
+              throw primaryErr;
             }
-          } else {
-            throw primaryErr;
           }
         }
       } else if (cfg.profile === 'MERCHANT_ECHANNEL') {

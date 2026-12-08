@@ -154,16 +154,24 @@ export function RemitaCheckoutModal({ payment, onClose, onSettled }: RemitaCheck
       const handler = window.RmPaymentEngine.init({
         key: publicKey,
         transactionId,
+        paymentIdentifier: transactionId,
         customerId: email,
         firstName,
         lastName,
         email,
         amount,
+        currency: payment.currency || 'NGN',
         narration,
         ...(currentRrr
           ? {
-              extendedData: {
-                customFields: [{ name: 'RRR', value: currentRrr }],
+              processRrr: true,
+              rrr: currentRrr,
+              extraData: {
+                rrr: currentRrr,
+                customFields: [
+                  { name: 'rrr', value: currentRrr },
+                  { name: 'RRR', value: currentRrr },
+                ],
               },
             }
           : {}),

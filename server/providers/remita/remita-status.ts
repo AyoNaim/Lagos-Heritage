@@ -66,10 +66,12 @@ export function normalizeRemitaStatusResponse(
 
   let status: NormalizedRemitaStatus = 'PENDING';
 
-  // Remita official documented success codes: '00' (Transaction Approved) or '01' (Approved / On-hold cleared)
+  // Remita official documented success codes: '00' / '01' or Checkout paymentState === 'APPROVED'
   if (
     statusCode === '00' ||
     statusCode === '01' ||
+    statusCode === 'APPROVED' ||
+    statusCode === 'COMPLETED' ||
     statusCode === 'PAID' ||
     statusCode === 'SUCCESS' ||
     statusCode === 'SUCCESSFUL'
@@ -79,6 +81,7 @@ export function normalizeRemitaStatusResponse(
     statusCode === '021' ||
     statusCode === '02' ||
     statusCode === 'PENDING' ||
+    statusCode === 'PROCESSING' ||
     lowerMsg.includes('pending') ||
     lowerMsg.includes('awaiting')
   ) {
@@ -106,14 +109,23 @@ export function normalizeRemitaStatusResponse(
   }
 
   const rrr = String(
-    nestedData.RRR || nestedData.rrr || raw.RRR || raw.rrr || fallbackRef.rrr || ''
+    nestedData.RRR ||
+      nestedData.rrr ||
+      nestedData.rrrNumber ||
+      raw.RRR ||
+      raw.rrr ||
+      raw.rrrNumber ||
+      fallbackRef.rrr ||
+      ''
   ).trim() || null;
 
   const internalRef = String(
     nestedData.orderId ||
       nestedData.transactionId ||
+      nestedData.paymentIdentifier ||
       raw.orderId ||
       raw.transactionId ||
+      raw.paymentIdentifier ||
       fallbackRef.internalRef ||
       ''
   ).trim() || null;

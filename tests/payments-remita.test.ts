@@ -71,7 +71,7 @@ describe('Remita Gateway Config & Production Safety', () => {
     );
   });
 
-  it('auto-detects INLINE_CONNECT when only REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are configured', () => {
+  it('auto-detects INLINE_CONNECT and routes pk_test_ keys to Remita Checkout Demo script and endpoints', () => {
     delete process.env.REMITA_INTEGRATION_PROFILE;
     delete process.env.REMITA_BILL_ID;
     delete process.env.REMITA_SERVICE_TYPE_ID;
@@ -79,17 +79,115 @@ describe('Remita Gateway Config & Production Safety', () => {
     delete process.env.REMITA_API_KEY;
     process.env.NODE_ENV = 'development';
     process.env.REMITA_ENVIRONMENT = 'DEMO';
-    process.env.REMITA_PUBLIC_KEY = 'QzAwMDAyNzEyNTl8MTEwNjE4NjF8OTlkMmJkNDk3';
+    process.env.REMITA_PUBLIC_KEY = 'pk_test_demo_public_key';
     process.env.REMITA_SECRET_KEY = 'sk_test_only_two_keys';
 
     const cfg = resolveRemitaServerConfig();
     assert.equal(cfg.profile, 'INLINE_CONNECT');
-    assert.equal(cfg.billingBaseUrl, 'https://demo.remita.net/remita/exapp/api/v1/send/api');
+    assert.equal(cfg.checkoutApiBaseUrl, 'https://api-checkout.remitademo.net/api/v1');
+    assert.equal(cfg.inlineScriptUrl, 'https://js.remitademo.net/js/payment-checkout.js');
     assert.equal(cfg.connectBaseUrl, 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1');
-    assert.equal(cfg.inlineApiBaseUrl, 'https://demo.remita.net/payment/v1');
   });
 
-  it('generates a real RRR in INLINE_CONNECT mode via inline pre_request or Connect Gateway fallback', async () => {
+  it('generates a real 12-digit RRR for pk_test_ via Remita Checkout /payment/pre (rrrNumber) and treats pre-payment 400 status=99 as PENDING', async () => {
+    const adapter = new RemitaAdapter({
+      environment: 'DEMO',
+      profile: 'INLINE_CONNECT',
+      isProductionNode: true,
+      billingBaseUrl: 'https://demo.remita.net/remita/exapp/api/v1/send/api',
+      connectBaseUrl: 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1',
+      checkoutApiBaseUrl: 'https://api-checkout.remitademo.net/api/v1',
+      eChannelBaseUrl: 'https://demo.remita.net/remita',
+      inlineApiBaseUrl: 'https://demo.remita.net/payment/v1',
+      inlineScriptUrl: 'https://js.remitademo.net/js/payment-checkout.js',
+      publicKey: 'pk_test_example',
+      secretKey: 'sk_test_example',
+      billerId: '',
+      billId: '',
+      serviceTypeId: '',
+      merchantId: '',
+      apiKey: '',
+      webhookSecret: '',
+      demoSimulationEnabled: false,
+      timeoutMs: 1000,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === 'https://api-checkout.remitademo.net/api/v1/payment/pre') {
+        return new Response(
+          JSON.stringify({
+            status: '00',
+            message: 'Approved or Completed Successfully.',
+            data: {
+              rrrNumber: '912284104951',
+              paymentIdentifier: 'LHC-TX-2026-CKO-01',
+              amount: 15000,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://api-checkout.remitademo.net/api/v1/payment/verify/LHC-TX-2026-CKO-01') {
+        return new Response(
+          JSON.stringify({ status: '99', message: 'Invalid Payment Identifier', data: null }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://api-checkout.remitademo.net/api/v1/payment/verify/LHC-TX-2026-CKO-PAID') {
+        return new Response(
+          JSON.stringify({
+            status: '00',
+            message: 'Approved',
+            data: {
+              paymentState: 'APPROVED',
+              rrrNumber: '912284104951',
+              paymentIdentifier: 'LHC-TX-2026-CKO-PAID',
+              amount: 15000,
+              paymentChannel: 'TRANSFER',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const gen = await adapter.generatePaymentReference({
+        internalTransactionReference: 'LHC-TX-2026-CKO-01',
+        invoiceNumber: 'INV-2026-ADM-001',
+        amountKobo: 1500000,
+        currency: 'NGN',
+        payerName: 'John Doe',
+        payerEmail: 'student@heritage.edu.ng',
+        payerPhone: '+2348030001111',
+        description: 'Admission Application Fee',
+      });
+      assert.equal(gen.rrr, '912284104951');
+      assert.equal(gen.checkoutMode, 'REMITA_CHECKOUT_DEMO');
+
+      const pendingCheck = await adapter.verifyPaymentStatus({
+        rrr: '912284104951',
+        internalTransactionReference: 'LHC-TX-2026-CKO-01',
+        expectedAmountKobo: 1500000,
+      });
+      assert.equal(pendingCheck.status, 'PENDING');
+
+      const paidCheck = await adapter.verifyPaymentStatus({
+        rrr: '912284104951',
+        internalTransactionReference: 'LHC-TX-2026-CKO-PAID',
+        expectedAmountKobo: 1500000,
+      });
+      assert.equal(paidCheck.status, 'VERIFIED');
+      assert.equal(paidCheck.amountVerifiedKobo, 1500000);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('generates a real RRR in INLINE_CONNECT mode via classic inline pre_request for base64 keys', async () => {
     const adapter = new RemitaAdapter({
       environment: 'DEMO',
       profile: 'INLINE_CONNECT',
@@ -145,16 +243,17 @@ describe('Remita Gateway Config & Production Safety', () => {
     }
   });
 
-  it('falls back to Connect Gateway RRR generation when pre_request rejects pk_test_ key and fails closed if Remita rejects all', async () => {
+  it('falls back cleanly across endpoints and fails closed if Remita rejects all', async () => {
     const adapter = new RemitaAdapter({
       environment: 'DEMO',
       profile: 'INLINE_CONNECT',
       isProductionNode: true,
       billingBaseUrl: 'https://demo.remita.net/remita/exapp/api/v1/send/api',
       connectBaseUrl: 'https://api-demo.systemspecsng.com/services/connect-gateway/api/v1',
+      checkoutApiBaseUrl: 'https://api-checkout.remitademo.net/api/v1',
       eChannelBaseUrl: 'https://demo.remita.net/remita',
       inlineApiBaseUrl: 'https://demo.remita.net/payment/v1',
-      inlineScriptUrl: 'https://demo.remita.net/payment/v1/remita-pay-inline.bundle.js',
+      inlineScriptUrl: 'https://js.remitademo.net/js/payment-checkout.js',
       publicKey: 'pk_test_example',
       secretKey: 'sk_test_example',
       billerId: '',
@@ -170,10 +269,16 @@ describe('Remita Gateway Config & Production Safety', () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: string | URL | Request) => {
       const url = String(input);
-      if (url.endsWith('/payment/v1/pre_request')) {
+      if (url.includes('/api/v1/payment/pre')) {
         return new Response(
-          JSON.stringify({ responseCode: '04', responseMsg: 'AUTHENTICATION_ERROR', responseData: [] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
+          JSON.stringify({ status: '05', message: 'Temporary checkout fallback' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/payment/charge')) {
+        return new Response(
+          JSON.stringify({ status: '401', message: 'Use next connect path' }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
         );
       }
       if (url.includes('/payment-engine/payment/initiate')) {
