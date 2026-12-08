@@ -184,4 +184,112 @@ describe('Vercel Serverless App Factory & Admin Academics Route', () => {
       }
     }
   });
+
+  it('normalizes BIGINT string IDs in GET /api/teacher/workspace and accepts coerced IDs in POST /api/teacher/scores', async () => {
+    const prevDbUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/lagos_heritage_test';
+
+    const queryOneMock = mock.method(db, 'queryOne', async (sql: string) => {
+      if (sql.includes('FROM sessions')) {
+        return { user_id: 7, expires_at: new Date(Date.now() + 60_000).toISOString(), revoked: false };
+      }
+      if (sql.includes('FROM users WHERE id =')) {
+        return {
+          id: '7',
+          email: 'teacher@lagosheritage.edu.ng',
+          username: 'teacher',
+          full_name: 'Mr. Tunde Balogun',
+          phone: null,
+          status: 'ACTIVE',
+        };
+      }
+      if (sql.includes('FROM academic_periods')) {
+        return { id: '1', name: 'First Term', session_name: '2026/2027' };
+      }
+      if (sql.includes('FROM teacher_assignments')) {
+        return { id: '10' };
+      }
+      if (sql.includes('FROM student_enrollments')) {
+        return { id: '100' };
+      }
+      return null;
+    });
+
+    const queryMock = mock.method(db, 'query', async (sql: string) => {
+      if (sql.includes('FROM roles r')) {
+        return [{ code: 'TEACHER' }];
+      }
+      if (sql.includes('FROM permissions p')) {
+        return [{ code: 'student.read' }, { code: 'result.enter' }, { code: 'attendance.manage' }];
+      }
+      if (sql.includes('FROM user_permission_overrides')) {
+        return [];
+      }
+      if (sql.includes('FROM teacher_assignments ta')) {
+        return [{ id: '10', teacher_user_id: '7', class_arm_id: '2', subject_id: '5', academic_period_id: '1' }];
+      }
+      if (sql.includes('FROM class_arms ca')) {
+        return [{ id: '2', arm_name: 'A', class_name: 'JSS 1' }];
+      }
+      if (sql.includes('FROM assessment_components')) {
+        return [{ id: '1', code: 'CA1', name: 'First CA', max_score: 15, sort_order: 1, is_exam: false }];
+      }
+      if (sql.includes('FROM student_enrollments se')) {
+        return [{ id: '12', admission_number: 'LHC/001', first_name: 'Ada', last_name: 'Obi', class_arm_id: '2' }];
+      }
+      return [];
+    });
+
+    const app = createApp({ ensureDbOnRequest: false });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address() as import('node:net').AddressInfo;
+      const wsRes = await fetch(`http://127.0.0.1:${address.port}/api/teacher/workspace`, {
+        headers: { Authorization: 'Bearer test-teacher-token' },
+      });
+      assert.equal(wsRes.status, 200);
+      const ws = (await wsRes.json()) as {
+        activePeriod: { id: unknown };
+        teacherAssignments: Array<{ id: unknown; class_arm_id: unknown; subject_id: unknown }>;
+        components: Array<{ id: unknown }>;
+        students: Array<{ id: unknown; class_arm_id: unknown }>;
+      };
+      assert.equal(typeof ws.activePeriod.id, 'number');
+      assert.equal(typeof ws.teacherAssignments[0].class_arm_id, 'number');
+      assert.equal(typeof ws.components[0].id, 'number');
+      assert.equal(typeof ws.students[0].id, 'number');
+
+      // Also verify POST /api/teacher/scores accepts PostgreSQL BIGINT-string IDs past Zod validation
+      const scoreRes = await fetch(`http://127.0.0.1:${address.port}/api/teacher/scores`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-teacher-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          studentId: '12',
+          classArmId: '2',
+          subjectId: '5',
+          scores: [{ componentId: '1', score: 99 }],
+          submitForReview: true,
+        }),
+      });
+      const scoreBody = (await scoreRes.json()) as { error?: string };
+      assert.equal(scoreRes.status, 400);
+      // Should fail on business max_score check (99 > 15), NOT on Zod "Invalid score submission."
+      assert.match(scoreBody.error || '', /exceeds configured maximum/);
+    } finally {
+      server.close();
+      queryOneMock.mock.restore();
+      queryMock.mock.restore();
+      if (prevDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = prevDbUrl;
+      }
+    }
+  });
 });

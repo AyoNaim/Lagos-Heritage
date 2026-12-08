@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { positiveIntId } from '../../shared/contracts.ts';
 import { db } from '../db/supabase.ts';
 import { authenticateMiddleware, type AuthenticatedRequest, writeAuditLog } from '../lib/security.ts';
 import { invoiceService } from '../services/payments/invoice-service.ts';
@@ -409,7 +410,7 @@ portalRouter.post('/assignments/:id/submit', authenticateMiddleware, async (req:
 });
 
 const correctionSchema = z.object({
-  studentId: z.number().int().positive(),
+  studentId: positiveIntId,
   fieldName: z.enum(['Full Name', 'Date of Birth', 'Home Address', 'Guardian Contact', 'Gender']),
   proposedValue: z.string().trim().min(2).max(200),
   reason: z.string().trim().min(5).max(400),

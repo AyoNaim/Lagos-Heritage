@@ -80,12 +80,14 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
 
   const activeAssignment = data.teacherAssignments[selectedAssignmentIdx];
   const classStudents = activeAssignment
-    ? data.students.filter((s) => s.class_arm_id === activeAssignment.class_arm_id)
+    ? data.students.filter((s) => Number(s.class_arm_id) === Number(activeAssignment.class_arm_id))
     : [];
 
   const getScoreRecord = (studentId: number) =>
     activeAssignment
-      ? data.scores.find((sc) => sc.student_id === studentId && sc.subject_id === activeAssignment.subject_id)
+      ? data.scores.find(
+          (sc) => Number(sc.student_id) === Number(studentId) && Number(sc.subject_id) === Number(activeAssignment.subject_id)
+        )
       : undefined;
 
   const isRecordLocked = (rec: ReturnType<typeof getScoreRecord>) =>
@@ -102,18 +104,18 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
     const localInputs = scoreInputs[key] || {};
 
     const scoresPayload = data.components.map((comp) => {
-      const existingVal = existing?.components.find((c) => c.component_id === comp.id)?.score ?? 0;
-      const val = localInputs[comp.id] !== undefined ? Number(localInputs[comp.id]) : existingVal;
-      return { componentId: comp.id, score: Number.isNaN(val) ? 0 : val };
+      const existingVal = existing?.components.find((c) => Number(c.component_id) === Number(comp.id))?.score ?? 0;
+      const val = localInputs[comp.id] !== undefined ? Number(localInputs[comp.id]) : Number(existingVal);
+      return { componentId: Number(comp.id), score: Number.isNaN(val) ? 0 : val };
     });
 
     await toast.promise(
       apiFetch<{ total: number; grade: string; status: string }>('/api/teacher/scores', {
         method: 'POST',
         body: JSON.stringify({
-          studentId,
-          classArmId: activeAssignment.class_arm_id,
-          subjectId: activeAssignment.subject_id,
+          studentId: Number(studentId),
+          classArmId: Number(activeAssignment.class_arm_id),
+          subjectId: Number(activeAssignment.subject_id),
           scores: scoresPayload,
           remark: remarkInputs[key] ?? existing?.subject_remark ?? '',
           submitForReview,
@@ -143,12 +145,12 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
       const localInputs = scoreInputs[key] || {};
       const scoresObj: Record<string, number> = {};
       for (const comp of data.components) {
-        const existingVal = existing?.components.find((c) => c.component_id === comp.id)?.score ?? 0;
-        const val = localInputs[comp.id] !== undefined ? Number(localInputs[comp.id]) : existingVal;
+        const existingVal = existing?.components.find((c) => Number(c.component_id) === Number(comp.id))?.score ?? 0;
+        const val = localInputs[comp.id] !== undefined ? Number(localInputs[comp.id]) : Number(existingVal);
         scoresObj[String(comp.id)] = Number.isNaN(val) ? 0 : val;
       }
       return {
-        studentId: st.id,
+        studentId: Number(st.id),
         scores: scoresObj,
         subjectRemark: remarkInputs[key] ?? existing?.subject_remark ?? '',
       };
@@ -158,9 +160,9 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
       apiFetch<{ message: string }>('/api/teacher/scores/bulk', {
         method: 'POST',
         body: JSON.stringify({
-          classArmId: activeAssignment.class_arm_id,
-          subjectId: activeAssignment.subject_id,
-          periodId: data.activePeriod.id,
+          classArmId: Number(activeAssignment.class_arm_id),
+          subjectId: Number(activeAssignment.subject_id),
+          periodId: Number(data.activePeriod.id),
           submitForReview,
           entries,
         }),
@@ -170,7 +172,7 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
       }),
       {
         loading: submitForReview ? 'Submitting entire class sheet...' : 'Saving all draft scores...',
-        success: (res) => res.message,
+        success: (res) => res.message || 'Class scores saved.',
         error: (err) => (err instanceof Error ? err.message : 'Bulk score save failed.'),
       }
     );
@@ -179,7 +181,7 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
   const handleSaveAttendance = async () => {
     if (!activeAssignment) return;
     const entries = classStudents.map((st) => ({
-      studentId: st.id,
+      studentId: Number(st.id),
       status: attStates[st.id] || 'PRESENT',
     }));
 
@@ -187,7 +189,7 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
       apiFetch<{ message: string }>('/api/teacher/attendance', {
         method: 'POST',
         body: JSON.stringify({
-          classArmId: activeAssignment.class_arm_id,
+          classArmId: Number(activeAssignment.class_arm_id),
           attendanceDate: attDate,
           entries,
         }),
@@ -207,8 +209,8 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
       apiFetch<{ message: string }>('/api/teacher/assignments', {
         method: 'POST',
         body: JSON.stringify({
-          classArmId: activeAssignment.class_arm_id,
-          subjectId: activeAssignment.subject_id,
+          classArmId: Number(activeAssignment.class_arm_id),
+          subjectId: Number(activeAssignment.subject_id),
           ...hwForm,
         }),
       }).then(async (res) => {
@@ -376,7 +378,7 @@ export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
                         <div className="font-mono text-xs text-slate-500">{st.admission_number}</div>
                       </td>
                       {data.components.map((c) => {
-                        const savedVal = rec?.components.find((x) => x.component_id === c.id)?.score ?? '';
+                        const savedVal = rec?.components.find((x) => Number(x.component_id) === Number(c.id))?.score ?? '';
                         const val = scoreInputs[key]?.[c.id] ?? String(savedVal);
                         return (
                           <td key={c.id} className="py-3 px-2 text-center">

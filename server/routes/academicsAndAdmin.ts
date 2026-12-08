@@ -5,6 +5,7 @@ import {
   createStaffUserSchema,
   formatZodFieldErrors,
   permissionOverrideSchema,
+  positiveIntId,
   timetableSlotSchema,
   updateUserRolesSchema,
   updateUserStatusSchema,
@@ -275,6 +276,11 @@ staffAdminRouter.get(
       }
       const scoresWithComponents = existingScores.map((row) => ({
         ...row,
+        student_id: Number(row.student_id),
+        class_arm_id: Number(row.class_arm_id),
+        result_subject_id: Number(row.result_subject_id),
+        subject_id: Number(row.subject_id),
+        total_score: Number(row.total_score),
         components: compMap.get(Number(row.result_subject_id)) || [],
       }));
 
@@ -293,10 +299,19 @@ staffAdminRouter.get(
       for (const sub of allSubs) {
         const key = Number(sub.assignment_id);
         if (!subMap.has(key)) subMap.set(key, []);
-        subMap.get(key)!.push(sub);
+        subMap.get(key)!.push({
+          ...sub,
+          id: Number(sub.id),
+          assignment_id: Number(sub.assignment_id),
+          student_id: Number(sub.student_id),
+        });
       }
       const homeworkWithSubmissions = homework.map((h) => ({
         ...h,
+        id: Number(h.id),
+        class_arm_id: Number(h.class_arm_id),
+        subject_id: Number(h.subject_id),
+        max_points: Number(h.max_points),
         submissions: subMap.get(Number(h.id)) || [],
       }));
 
@@ -314,14 +329,41 @@ staffAdminRouter.get(
         if (!msgMap.has(key)) msgMap.set(key, []);
         msgMap.get(key)!.push(m);
       }
-      const threads = threadsRaw.map((t) => ({ ...t, messages: msgMap.get(Number(t.id)) || [] }));
+      const threads = threadsRaw.map((t) => ({
+        ...t,
+        id: Number(t.id),
+        student_id: Number(t.student_id),
+        messages: msgMap.get(Number(t.id)) || [],
+      }));
 
       res.json({
-        activePeriod,
-        teacherAssignments,
-        formClassArms,
-        components,
-        students,
+        activePeriod: {
+          ...activePeriod,
+          id: Number(activePeriod.id),
+        },
+        teacherAssignments: teacherAssignments.map((ta) => ({
+          ...ta,
+          id: Number(ta.id),
+          teacher_user_id: Number(ta.teacher_user_id),
+          class_arm_id: Number(ta.class_arm_id),
+          subject_id: Number(ta.subject_id),
+          academic_period_id: Number(ta.academic_period_id),
+        })),
+        formClassArms: formClassArms.map((fa) => ({
+          ...fa,
+          id: Number(fa.id),
+        })),
+        components: components.map((c: Record<string, unknown>) => ({
+          ...c,
+          id: Number(c.id),
+          max_score: Number(c.max_score),
+          sort_order: Number(c.sort_order),
+        })),
+        students: students.map((s) => ({
+          ...s,
+          id: Number(s.id),
+          class_arm_id: Number(s.class_arm_id),
+        })),
         scores: scoresWithComponents,
         timetable,
         homework: homeworkWithSubmissions,
@@ -336,11 +378,11 @@ staffAdminRouter.get(
 );
 
 const attendanceSchema = z.object({
-  classArmId: z.number().int().positive(),
+  classArmId: positiveIntId,
   attendanceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   entries: z.array(
     z.object({
-      studentId: z.number().int().positive(),
+      studentId: positiveIntId,
       status: z.enum(['PRESENT', 'ABSENT', 'LATE', 'EXCUSED']),
       note: z.string().max(200).optional(),
       correctionReason: z.string().max(300).optional(),
@@ -451,10 +493,10 @@ staffAdminRouter.post(
 );
 
 const scoreEntrySchema = z.object({
-  studentId: z.number().int().positive(),
-  classArmId: z.number().int().positive(),
-  subjectId: z.number().int().positive(),
-  scores: z.array(z.object({ componentId: z.number().int().positive(), score: z.number().min(0) })),
+  studentId: positiveIntId,
+  classArmId: positiveIntId,
+  subjectId: positiveIntId,
+  scores: z.array(z.object({ componentId: positiveIntId, score: z.coerce.number().min(0, 'Score cannot be negative.') })).min(1),
   remark: z.string().trim().max(300).optional(),
   submitForReview: z.boolean().optional(),
 });
@@ -466,7 +508,12 @@ staffAdminRouter.post(
   async (req: AuthenticatedRequest, res) => {
     const parsed = scoreEntrySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid score submission.' });
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({
+        error: formatted.message || 'Invalid score submission.',
+        code: 'VALIDATION_ERROR',
+        fields: formatted.fields,
+      });
       return;
     }
 
@@ -754,7 +801,11 @@ staffAdminRouter.post(
         newValue: `Subject:${d.subjectId} Students:${processedCount}`,
       });
 
-      res.json({ processedCount, status: d.submitForReview ? 'SUBMITTED' : 'DRAFT' });
+      res.json({
+        processedCount,
+        status: d.submitForReview ? 'SUBMITTED' : 'DRAFT',
+        message: `${d.submitForReview ? 'Submitted' : 'Saved'} scores for ${processedCount} student(s).`,
+      });
     } catch (err) {
       sendErrorResponse(res, err, req.requestId);
     }
@@ -767,12 +818,12 @@ staffAdminRouter.post(
   requirePermission('result.enter'),
   async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      classArmId: z.number().int().positive(),
-      subjectId: z.number().int().positive(),
+      classArmId: positiveIntId,
+      subjectId: positiveIntId,
       title: z.string().trim().min(3).max(160),
       instructions: z.string().trim().min(5).max(2000),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-      maxPoints: z.number().int().min(1).max(100),
+      maxPoints: z.coerce.number().int().min(1).max(100),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {

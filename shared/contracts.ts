@@ -8,6 +8,11 @@ export const genderSchema = z.enum(GENDER_OPTIONS, {
   error: 'Gender must be Male or Female.',
 });
 
+export const positiveIntId = z
+  .union([z.number(), z.string().trim().regex(/^\d+$/, 'Must be a valid positive integer ID.')])
+  .transform((val) => Number(val))
+  .pipe(z.number().int().positive());
+
 export const isoDateSchema = z
   .string()
   .trim()
@@ -19,8 +24,8 @@ export const hhmmTimeSchema = z
   .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be in 24-hour HH:MM format (e.g. 08:40).');
 
 export const applicationDraftSchema = z.object({
-  admissionPeriodId: z.number().int().positive(),
-  intendedClassId: z.number().int().positive(),
+  admissionPeriodId: positiveIntId,
+  intendedClassId: positiveIntId,
   candidateFirstName: z.string().trim().min(2, 'First name must be at least 2 characters.').max(80),
   candidateLastName: z.string().trim().min(2, 'Last name must be at least 2 characters.').max(80),
   candidateMiddleName: z.string().trim().max(80).optional().nullable(),
@@ -38,24 +43,24 @@ export const applicationDraftSchema = z.object({
 });
 
 export const resultScoreEntrySchema = z.object({
-  studentId: z.number().int().positive(),
-  classArmId: z.number().int().positive(),
-  subjectId: z.number().int().positive(),
-  periodId: z.number().int().positive(),
+  studentId: positiveIntId,
+  classArmId: positiveIntId,
+  subjectId: positiveIntId,
+  periodId: positiveIntId,
   scores: z.record(z.string(), z.number().min(0, 'Score cannot be negative.').max(100, 'Score cannot exceed 100.')),
   subjectRemark: z.string().trim().max(240).optional(),
   submitForReview: z.boolean().optional(),
 });
 
 export const bulkResultScoreEntrySchema = z.object({
-  classArmId: z.number().int().positive(),
-  subjectId: z.number().int().positive(),
-  periodId: z.number().int().positive(),
+  classArmId: positiveIntId,
+  subjectId: positiveIntId,
+  periodId: positiveIntId,
   submitForReview: z.boolean().optional(),
   entries: z
     .array(
       z.object({
-        studentId: z.number().int().positive(),
+        studentId: positiveIntId,
         scores: z.record(z.string(), z.number().min(0).max(100)),
         subjectRemark: z.string().trim().max(240).optional(),
       })
@@ -66,10 +71,10 @@ export const bulkResultScoreEntrySchema = z.object({
 
 export const timetableSlotSchema = z
   .object({
-    periodId: z.number().int().positive(),
-    classArmId: z.number().int().positive(),
-    subjectId: z.number().int().positive(),
-    teacherUserId: z.number().int().positive(),
+    periodId: positiveIntId,
+    classArmId: positiveIntId,
+    subjectId: positiveIntId,
+    teacherUserId: positiveIntId,
     dayOfWeek: z.enum(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']),
     periodNumber: z.number().int().min(1).max(9),
     startTime: hhmmTimeSchema,
@@ -120,12 +125,12 @@ export const updateUserStatusSchema = z.object({
 });
 
 export const assignFeeChargeSchema = z.object({
-  feeCategoryId: z.number().int().positive(),
-  periodId: z.number().int().positive(),
+  feeCategoryId: positiveIntId,
+  periodId: positiveIntId,
   targetScope: z.enum(['STUDENT', 'SELECTED_STUDENTS', 'CLASS_ARM', 'ALL_ACTIVE']).default('STUDENT'),
-  studentId: z.number().int().positive().optional(),
-  studentIds: z.array(z.number().int().positive()).optional(),
-  classArmId: z.number().int().positive().optional(),
+  studentId: positiveIntId.optional(),
+  studentIds: z.array(positiveIntId).optional(),
+  classArmId: positiveIntId.optional(),
   description: z.string().trim().min(3, 'Charge description is required.').max(200),
   amount: z.number().positive('Amount must be greater than zero.'),
   dueDate: isoDateSchema,
@@ -133,7 +138,7 @@ export const assignFeeChargeSchema = z.object({
 });
 
 export const manualBankPaymentSchema = z.object({
-  invoiceId: z.number().int().positive(),
+  invoiceId: positiveIntId,
   amount: z.number().positive('Amount must be greater than zero.'),
   paymentChannel: z.enum(['BANK_TELLER', 'BANK_TRANSFER', 'POS', 'CHEQUE', 'MANUAL_CASH']).default('BANK_TRANSFER'),
   bankReference: z.string().trim().min(3, 'Bank reference / teller number is required.').max(120),
@@ -142,7 +147,7 @@ export const manualBankPaymentSchema = z.object({
 });
 
 export const invoiceAdjustmentSchema = z.object({
-  invoiceId: z.number().int().positive(),
+  invoiceId: positiveIntId,
   adjustmentType: z.enum(['DISCOUNT', 'SCHOLARSHIP', 'WAIVER', 'CORRECTION', 'REFUND', 'REVERSED']),
   amount: z.number().positive('Adjustment amount must be greater than zero.'),
   direction: z.enum(['CREDIT_REDUCE', 'DEBIT_INCREASE']).optional(),
