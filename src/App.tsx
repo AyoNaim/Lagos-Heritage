@@ -23,12 +23,20 @@ import {
   Newspaper,
   ShieldAlert,
   UserCheck,
+  UserCog,
   Users,
 } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import { toast } from 'sonner';
 import { ApiError, apiFetch, setAuthToken } from './lib/api.ts';
 import type { AuthUser, NotificationItem, PublicBootstrapData } from './types/domain.ts';
+import {
+  canAccessStaffWorkspace,
+  getPrimaryRoleTitle,
+  getVisibleStaffTabs,
+  hasFinancialAccess,
+  hasUserPermission,
+} from '../shared/permissions.ts';
 import { Toaster } from './components/ui/sonner.tsx';
 import { Sheet, SheetContent } from './components/ui/sheet.tsx';
 import { PublicWebsite, type PublicPageKey } from './components/public/PublicWebsite.tsx';
@@ -151,29 +159,14 @@ export default function App() {
     if (!user) return [];
     const items: NavItem[] = [];
     const hasRole = (r: string) => user.roles.includes(r);
-    const hasPerm = (p: string) => hasRole('SUPER_ADMIN') || user.permissions.includes(p);
 
-    const isStaff =
-      hasRole('SUPER_ADMIN') ||
-      hasRole('SCHOOL_ADMIN') ||
-      hasRole('ADMISSIONS_OFFICER') ||
-      hasRole('FINANCE_OFFICER') ||
-      hasRole('ACADEMIC_ADMIN') ||
-      hasRole('TEACHER');
+    if (canAccessStaffWorkspace(user)) {
+      const visibleTabs = new Set(getVisibleStaffTabs(user));
 
-    if (isStaff) {
-      if (
-        hasPerm('admission.review') ||
-        hasPerm('result.approve') ||
-        hasPerm('payment.read') ||
-        hasPerm('student.read') ||
-        hasPerm('audit.read') ||
-        hasPerm('content.publish') ||
-        hasPerm('settings.manage')
-      ) {
+      if (visibleTabs.has('OVERVIEW')) {
         items.push({ id: 'staff:overview', group: 'Staff & Administration', label: 'Overview', icon: LayoutDashboard });
       }
-      if (hasPerm('student.read') || hasPerm('settings.manage')) {
+      if (visibleTabs.has('CLASSES')) {
         items.push({
           id: 'staff:classes',
           group: 'Staff & Administration',
@@ -181,13 +174,13 @@ export default function App() {
           icon: GraduationCap,
         });
       }
-      if (hasPerm('result.enter') || hasPerm('attendance.manage')) {
+      if (visibleTabs.has('TEACHER')) {
         items.push({ id: 'staff:teacher', group: 'Staff & Administration', label: 'Teacher Desk', icon: BookOpen });
       }
-      if (hasPerm('admission.review')) {
+      if (visibleTabs.has('ADMISSIONS')) {
         items.push({ id: 'staff:admissions', group: 'Staff & Administration', label: 'Admissions', icon: ClipboardCheck });
       }
-      if (hasPerm('result.approve') || hasPerm('timetable.manage') || hasPerm('settings.manage')) {
+      if (visibleTabs.has('ACADEMICS')) {
         items.push({
           id: 'staff:academics',
           group: 'Staff & Administration',
@@ -195,17 +188,20 @@ export default function App() {
           icon: Award,
         });
       }
-      if (hasPerm('student.read')) {
+      if (hasUserPermission(user, 'student.read')) {
         items.push({ id: 'staff:students', group: 'Staff & Administration', label: 'Student Registry', icon: Users });
       }
-      if (hasPerm('payment.read')) {
+      if (visibleTabs.has('FINANCE') && hasFinancialAccess(user)) {
         items.push({ id: 'staff:finance', group: 'Staff & Administration', label: 'Finance & Remita', icon: CreditCard });
       }
-      if (hasPerm('content.publish')) {
+      if (hasUserPermission(user, 'content.publish')) {
         items.push({ id: 'staff:cms', group: 'Staff & Administration', label: 'News & Notices', icon: Newspaper });
       }
-      if (hasPerm('audit.read')) {
+      if (hasUserPermission(user, 'audit.read')) {
         items.push({ id: 'staff:audit', group: 'Staff & Administration', label: 'Audit Logs', icon: ShieldAlert });
+      }
+      if (visibleTabs.has('USERS')) {
+        items.push({ id: 'staff:users', group: 'Staff & Administration', label: 'Staff & Roles', icon: UserCog });
       }
     }
 
@@ -260,10 +256,31 @@ export default function App() {
     setUser(authedUser);
     setViewMode('workspace');
     setActiveNavId('');
+    const params = new URLSearchParams(window.location.search);
+    const paymentRef = params.get('paymentRef') || params.get('orderId');
+    const rrrParam = params.get('rrr') || params.get('RRR');
+
     if (window.location.pathname !== '/portal') {
       window.history.pushState({}, '', '/portal');
+    } else if (paymentRef || rrrParam) {
+      window.history.replaceState({}, '', '/portal');
     }
     await loadMe();
+
+    if (paymentRef || rrrParam) {
+      try {
+        const res = await apiFetch<{ status: string; message: string }>('/api/payments/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(paymentRef ? { internalRef: paymentRef } : {}),
+            ...(rrrParam ? { rrr: rrrParam } : {}),
+          }),
+        });
+        toast.info(`Remita Return Verification (${res.status}): ${res.message}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Unable to verify payment callback on server.');
+      }
+    }
   };
 
   const handleSignOut = async () => {
@@ -477,7 +494,8 @@ export default function App() {
       <div className="p-4 border-t border-[#C8C4BA] space-y-3 shrink-0 bg-[#F5F2EB]">
         <div className="px-1">
           <p className="text-xs font-semibold text-[#292A26] truncate">{user.fullName}</p>
-          <p className="text-[11px] text-[#5F6058] truncate">{user.roles.join(' · ')}</p>
+          <p className="text-[11px] font-medium text-[#14532D] truncate">{getPrimaryRoleTitle(user)}</p>
+          <p className="text-[10px] font-mono text-[#5F6058] truncate">{user.roles.join(' · ')}</p>
         </div>
         <button
           type="button"

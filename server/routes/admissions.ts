@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
+import { applicationDraftSchema, formatZodFieldErrors } from '../../shared/contracts.ts';
 import { db, getSupabaseAdmin, runInTransaction, UPLOAD_DIR } from '../db/supabase.ts';
+import { parsePositiveIntId, sendErrorResponse } from '../lib/errors.ts';
 import {
   authenticateMiddleware,
   type AuthenticatedRequest,
@@ -11,6 +13,7 @@ import {
   requirePermission,
   writeAuditLog,
 } from '../lib/security.ts';
+import { invoiceService } from '../services/payments/invoice-service.ts';
 
 export const admissionsRouter = Router();
 
@@ -127,29 +130,11 @@ admissionsRouter.get('/my-applications', authenticateMiddleware, async (req: Aut
   }
 });
 
-const applicationSchema = z.object({
-  admissionPeriodId: z.number().int().positive(),
-  intendedClassId: z.number().int().positive(),
-  candidateFirstName: z.string().trim().min(2).max(80),
-  candidateLastName: z.string().trim().min(2).max(80),
-  candidateMiddleName: z.string().trim().max(80).optional(),
-  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  gender: z.enum(['Male', 'Female', 'Prefer not to say']),
-  previousSchool: z.string().trim().min(2).max(150),
-  previousClass: z.string().trim().min(2).max(60),
-  homeAddress: z.string().trim().min(5).max(240),
-  guardianName: z.string().trim().min(2).max(120),
-  guardianRelationship: z.string().trim().min(2).max(60),
-  guardianEmail: z.string().trim().email().max(150),
-  guardianPhone: z.string().trim().min(7).max(40),
-  emergencyContact: z.string().trim().min(7).max(120),
-  academicNotes: z.string().trim().max(1000).optional(),
-});
-
 admissionsRouter.post('/applications', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
-  const parsed = applicationSchema.safeParse(req.body);
+  const parsed = applicationDraftSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please check application form fields.' });
+    const formatted = formatZodFieldErrors(parsed.error);
+    res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
     return;
   }
   const d = parsed.data;
@@ -540,9 +525,10 @@ admissionsRouter.post(
     }
 
     try {
+      const safeAppId = parsePositiveIntId(req.params.id, 'application ID');
       const appRow = await db.queryOne<Record<string, unknown>>(
-        'SELECT * FROM admission_applications WHERE id = $1',
-        [appId]
+        `SELECT *, date_of_birth::TEXT as date_of_birth_iso FROM admission_applications WHERE id = $1`,
+        [safeAppId]
       );
 
       if (!appRow) {
@@ -562,8 +548,8 @@ admissionsRouter.post(
         return;
       }
 
-      const activePeriod = await db.queryOne<{ id: number }>(
-        'SELECT id FROM academic_periods WHERE is_active = TRUE LIMIT 1'
+      const activePeriod = await db.queryOne<{ id: number; session_id: number }>(
+        'SELECT id, session_id FROM academic_periods WHERE is_active = TRUE LIMIT 1'
       );
       if (!activePeriod) {
         res.status(400).json({ error: 'No active academic period configured.' });
@@ -599,6 +585,9 @@ admissionsRouter.post(
           ]);
         }
 
+        const dobString = String(appRow.date_of_birth_iso || appRow.date_of_birth).slice(0, 10);
+        const normalizedGender = String(appRow.gender) === 'Male' ? 'Male' : 'Female';
+
         const insertedStudent = await tx.queryOne<{ id: number }>(
           `INSERT INTO students (
             user_id, admission_number, first_name, last_name, middle_name, date_of_birth,
@@ -611,8 +600,8 @@ admissionsRouter.post(
             String(appRow.candidate_first_name),
             String(appRow.candidate_last_name),
             appRow.candidate_middle_name ? String(appRow.candidate_middle_name) : null,
-            String(appRow.date_of_birth),
-            String(appRow.gender),
+            dobString,
+            normalizedGender,
             String(appRow.home_address),
             hashPassword(pin),
           ]
@@ -655,24 +644,33 @@ admissionsRouter.post(
         ]);
         if (armRow) {
           const sched = await tx.query<Record<string, unknown>>(
-            `SELECT fs.fee_category_id, fs.amount::FLOAT8 as amount, fs.due_date::TEXT as due_date, fc.name as cat_name
+            `SELECT fs.id as fee_schedule_id, fs.fee_category_id, fs.amount::FLOAT8 as amount,
+                    fs.due_date::TEXT as due_date, fs.is_mandatory, fc.name as cat_name
              FROM fee_schedules fs
              JOIN fee_categories fc ON fc.id = fs.fee_category_id
-             WHERE fs.class_id = $1 AND fs.academic_period_id = $2`,
+             WHERE fs.class_id = $1 AND fs.academic_period_id = $2 AND fs.status = 'ACTIVE'`,
             [Number(armRow.class_id), Number(activePeriod.id)]
           );
 
           for (const s of sched) {
+            const amt = Number(s.amount);
             await tx.execute(
-              `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_period_id, description, amount_due, due_date, status)
-               VALUES ($1, $2, $3, $4, $5, $6, 'UNPAID')`,
+              `INSERT INTO student_fee_obligations (
+                student_id, fee_category_id, fee_schedule_id, academic_session_id, academic_period_id,
+                description, original_amount, amount_due, discount_amount, adjustment_amount, amount_paid,
+                due_date, is_mandatory, assigned_by_user_id, status
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 0, 0, 0, $8, $9, $10, 'UNPAID')`,
               [
                 studentId,
                 Number(s.fee_category_id),
+                Number(s.fee_schedule_id),
+                Number(activePeriod.session_id),
                 Number(activePeriod.id),
                 `${String(s.cat_name)} (New Enrolment)`,
-                Number(s.amount),
+                amt,
                 String(s.due_date),
+                Boolean(s.is_mandatory ?? true),
+                req.user!.id,
               ]
             );
           }
@@ -682,7 +680,7 @@ admissionsRouter.post(
           `UPDATE admission_applications
            SET status = 'ENROLLED', enrolled_student_id = $1, updated_at = NOW()
            WHERE id = $2`,
-          [studentId, appId]
+          [studentId, safeAppId]
         );
 
         await tx.execute('INSERT INTO notifications (user_id, title, message, category) VALUES ($1, $2, $3, $4)', [
@@ -694,6 +692,12 @@ admissionsRouter.post(
 
         return { studentId, admissionNumber: admNo, activationPin: pin };
       });
+
+      try {
+        await invoiceService.ensureStudentInvoices(result.studentId);
+      } catch (invErr) {
+        console.warn('[Enrolment Invoice Generation Note]', invErr);
+      }
 
       await writeAuditLog({
         actorUserId: req.user!.id,
@@ -707,7 +711,7 @@ admissionsRouter.post(
 
       res.status(201).json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to complete enrolment.' });
+      sendErrorResponse(res, err, req.requestId);
     }
   }
 );

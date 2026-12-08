@@ -340,7 +340,20 @@ export class RemitaAdapter {
         const lookupKey = params.rrr || params.internalTransactionReference;
         raw = await client.billingPaymentStatus(lookupKey);
       } else if (cfg.profile === 'INLINE_CONNECT') {
-        raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
+        try {
+          raw = await client.inlineVerifyTransaction(params.internalTransactionReference);
+        } catch (primaryErr) {
+          if (
+            primaryErr instanceof RemitaHttpError &&
+            !primaryErr.isNetworkOrTimeout &&
+            params.rrr &&
+            params.rrr !== params.internalTransactionReference
+          ) {
+            raw = await client.inlineVerifyTransaction(params.rrr);
+          } else {
+            throw primaryErr;
+          }
+        }
       } else if (cfg.profile === 'MERCHANT_ECHANNEL') {
         if (!params.rrr) {
           throw new Error('RRR is required for Remita Classic E-Channels verification.');

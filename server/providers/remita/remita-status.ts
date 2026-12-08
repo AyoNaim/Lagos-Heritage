@@ -38,8 +38,12 @@ export function normalizeRemitaStatusResponse(
         ? (raw.data as Record<string, unknown>)
         : raw;
 
+  const hasDistinctNested = nestedData !== raw;
   const statusCode = String(
-    raw.status ||
+    (hasDistinctNested
+      ? nestedData.paymentState || nestedData.status || nestedData.responseCode
+      : '') ||
+      raw.status ||
       raw.responseCode ||
       nestedData.status ||
       nestedData.responseCode ||

@@ -81,6 +81,25 @@ interface PortalPayload {
     due_date: string;
     status: string;
   }>;
+  invoices?: Array<{
+    id: number;
+    invoice_number: string;
+    fee_category: string;
+    description: string;
+    subtotal: number;
+    discount: number;
+    adjustment_amount: number;
+    total_amount: number;
+    amount_paid: number;
+    status: string;
+    active_rrr: string | null;
+    active_internal_ref: string | null;
+    active_attempt_status: string | null;
+    latest_receipt_id: number | null;
+    latest_receipt_number: string | null;
+    period_name: string | null;
+    session_name: string | null;
+  }>;
   payments: Array<{
     id: number;
     internal_ref: string;
@@ -562,6 +581,85 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
             )}
           </div>
 
+          {data.invoices && data.invoices.length > 0 && (
+            <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
+              <h3 className="text-lg font-semibold text-slate-900">Student Fee Invoices &amp; Active Remita RRRs</h3>
+              <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
+                <table className="w-full min-w-[600px] text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3 font-medium">Invoice #</th>
+                      <th className="py-2 px-3 font-medium">Description</th>
+                      <th className="py-2 px-3 font-medium text-right">Total</th>
+                      <th className="py-2 px-3 font-medium text-right">Paid</th>
+                      <th className="py-2 px-3 font-medium">RRR / Status</th>
+                      <th className="py-2 pl-3 font-medium text-right">Documents</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {data.invoices.map((inv) => (
+                      <tr key={inv.id}>
+                        <td className="py-2.5 pr-3 font-mono font-semibold text-slate-800">{inv.invoice_number}</td>
+                        <td className="py-2.5 px-3 text-slate-800">
+                          <div>{inv.description}</div>
+                          <div className="text-[11px] text-slate-500">{inv.fee_category}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatNaira(inv.total_amount)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-900">
+                          {formatNaira(inv.amount_paid)}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono">
+                          <div>{inv.status}</div>
+                          {inv.active_rrr && <div className="text-[11px] text-slate-500">RRR {inv.active_rrr}</div>}
+                        </td>
+                        <td className="py-2.5 pl-3 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              toast.promise(
+                                downloadSignedResource('INVOICE', inv.id, `${inv.invoice_number}.pdf`),
+                                {
+                                  loading: 'Downloading Invoice PDF...',
+                                  success: 'Invoice PDF downloaded.',
+                                  error: (e) => (e instanceof Error ? e.message : 'Download failed.'),
+                                }
+                              )
+                            }
+                            className="text-slate-700 font-medium hover:underline inline-flex items-center gap-1"
+                          >
+                            <Download className="w-3 h-3" /> Invoice
+                          </button>
+                          {inv.latest_receipt_id && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                toast.promise(
+                                  downloadSignedResource(
+                                    'RECEIPT',
+                                    inv.latest_receipt_id!,
+                                    `${inv.latest_receipt_number || 'receipt'}.pdf`
+                                  ),
+                                  {
+                                    loading: 'Downloading Receipt PDF...',
+                                    success: 'Official Receipt downloaded.',
+                                    error: (e) => (e instanceof Error ? e.message : 'Download failed.'),
+                                  }
+                                )
+                              }
+                              className="text-emerald-900 font-medium hover:underline inline-flex items-center gap-1"
+                            >
+                              <Download className="w-3 h-3" /> Receipt
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
             <h3 className="text-lg font-semibold text-slate-900">Immutable Payment History &amp; Official Receipts</h3>
             <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
@@ -628,29 +726,82 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
       {activeTab === 'academics' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
-            <h3 className="font-semibold text-slate-900 flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-emerald-900 shrink-0" /> Weekly Class Timetable
-            </h3>
-            <div className="divide-y divide-slate-100 text-sm">
-              {data.timetable.map((t, idx) => (
-                <div key={idx} className="py-2.5 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <p className="font-medium text-slate-900">
-                      {t.day_of_week} · Period {t.period_number}
-                    </p>
-                    <p className="text-xs text-slate-600 truncate">
-                      {t.subject_name} · {t.teacher_name}
-                    </p>
-                  </div>
-                  <div className="text-right font-mono text-xs text-slate-600 tabular-nums shrink-0">
-                    <div>
-                      {t.start_time}–{t.end_time}
-                    </div>
-                    <div>{t.venue}</div>
-                  </div>
-                </div>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="font-semibold text-slate-900 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-emerald-900 shrink-0" /> Weekly Class Timetable
+              </h3>
+              {Boolean(student.class_arm_id) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    toast.promise(
+                      downloadSignedResource(
+                        'CLASS_TIMETABLE',
+                        Number(student.class_arm_id),
+                        `class-timetable-${String(student.class_name || '')}-${String(student.arm_name || '')}.pdf`
+                      ),
+                      {
+                        loading: 'Generating signed class timetable PDF...',
+                        success: 'Class timetable PDF downloaded.',
+                        error: (e) => (e instanceof Error ? e.message : 'Download failed.'),
+                      }
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" /> Timetable PDF
+                </button>
+              )}
             </div>
+            {data.timetable.length === 0 ? (
+              <p className="text-xs text-slate-500">No timetable slots published for this class arm yet.</p>
+            ) : (
+              <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
+                <table className="w-full min-w-[640px] text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-stone-50 text-slate-600">
+                      <th className="py-2 px-2.5 font-semibold">Period</th>
+                      {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => (
+                        <th key={day} className="py-2 px-2.5 font-semibold">
+                          {day.slice(0, 3)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {Array.from(new Set(data.timetable.map((t) => t.period_number)))
+                      .sort((a, b) => a - b)
+                      .map((periodNum) => (
+                        <tr key={periodNum} className="align-top">
+                          <td className="py-2.5 px-2.5 font-mono font-semibold text-slate-700 bg-stone-50/60">
+                            P{periodNum}
+                          </td>
+                          {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
+                            const slot = data.timetable.find(
+                              (t) => t.day_of_week === day && t.period_number === periodNum
+                            );
+                            return (
+                              <td key={day} className="py-2 px-2.5 border-l border-slate-100">
+                                {slot ? (
+                                  <div>
+                                    <p className="font-semibold text-slate-900">{slot.subject_name}</p>
+                                    <p className="text-[11px] text-slate-600">{slot.teacher_name}</p>
+                                    <p className="font-mono text-[10px] text-slate-500">
+                                      {slot.start_time} · {slot.venue}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
@@ -783,7 +934,14 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
                 <label className="block text-xs font-medium text-slate-600 mb-1">Field to Correct</label>
                 <select
                   value={correctionForm.fieldName}
-                  onChange={(e) => setCorrectionForm({ ...correctionForm, fieldName: e.target.value })}
+                  onChange={(e) => {
+                    const nextField = e.target.value;
+                    setCorrectionForm({
+                      ...correctionForm,
+                      fieldName: nextField,
+                      proposedValue: nextField === 'Gender' ? 'Female' : '',
+                    });
+                  }}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
                 >
                   <option>Home Address</option>
@@ -795,12 +953,24 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Proposed Value</label>
-                <input
-                  required
-                  value={correctionForm.proposedValue}
-                  onChange={(e) => setCorrectionForm({ ...correctionForm, proposedValue: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                />
+                {correctionForm.fieldName === 'Gender' ? (
+                  <select
+                    required
+                    value={correctionForm.proposedValue || 'Female'}
+                    onChange={(e) => setCorrectionForm({ ...correctionForm, proposedValue: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  >
+                    <option value="Female">Female</option>
+                    <option value="Male">Male</option>
+                  </select>
+                ) : (
+                  <input
+                    required
+                    value={correctionForm.proposedValue}
+                    onChange={(e) => setCorrectionForm({ ...correctionForm, proposedValue: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Reason</label>

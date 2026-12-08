@@ -62,6 +62,9 @@ export function resolveRemitaServerConfig(
     profile = rawProfile;
   } else if (merchantId && apiKey && serviceTypeId && !publicKey && !secretKey) {
     profile = 'MERCHANT_ECHANNEL';
+  } else if (publicKey && secretKey && !billId && !serviceTypeId) {
+    // 2-key Remita integration (Public Key + Secret Key only) uses Remita Inline + Connect verify API
+    profile = 'INLINE_CONNECT';
   }
 
   // Strictly block DEMO_SANDBOX or simulation in LIVE or NODE_ENV=production

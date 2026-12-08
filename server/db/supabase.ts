@@ -3,10 +3,24 @@ import { Pool, type PoolClient, type QueryResultRow } from 'pg';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+export const UPLOAD_DIR = isServerless
+  ? path.resolve('/tmp', 'lagos-heritage-uploads')
+  : path.resolve(process.cwd(), 'uploads');
+
+export function ensureUploadDir(): string {
+  try {
+    if (!fs.existsSync(UPLOAD_DIR)) {
+      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    }
+  } catch (err) {
+    console.warn('[Storage Warning] Unable to create local upload directory:', err instanceof Error ? err.message : err);
+  }
+  return UPLOAD_DIR;
 }
+
+ensureUploadDir();
 
 export interface SupabaseConfigStatus {
   configured: boolean;
@@ -33,34 +47,42 @@ export function getSupabaseConfigStatus(): SupabaseConfigStatus {
   };
 }
 
-let poolInstance: Pool | null = null;
-let supabaseAdminInstance: SupabaseClient | null = null;
+const globalForDb = globalThis as unknown as {
+  __lhcPgPool?: Pool;
+  __lhcSupabaseAdmin?: SupabaseClient;
+  __lhcDbInitPromise?: Promise<void> | null;
+  __lhcDbReady?: boolean;
+};
 
 export function getPgPool(): Pool {
-  if (poolInstance) return poolInstance;
+  if (globalForDb.__lhcPgPool) return globalForDb.__lhcPgPool;
   const connectionString = (process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '').trim();
   if (!connectionString) {
     throw new Error('Supabase PostgreSQL DATABASE_URL is not configured in environment secrets.');
   }
   const useSsl = !connectionString.includes('localhost') && !connectionString.includes('127.0.0.1');
-  poolInstance = new Pool({
+  const pool = new Pool({
     connectionString,
     ssl: useSsl ? { rejectUnauthorized: false } : false,
-    max: 15,
-    idleTimeoutMillis: 30_000,
+    max: isServerless ? 5 : 15,
+    idleTimeoutMillis: isServerless ? 15_000 : 30_000,
+    connectionTimeoutMillis: 10_000,
+    allowExitOnIdle: isServerless,
   });
-  return poolInstance;
+  globalForDb.__lhcPgPool = pool;
+  return pool;
 }
 
 export function getSupabaseAdmin(): SupabaseClient | null {
-  if (supabaseAdminInstance) return supabaseAdminInstance;
+  if (globalForDb.__lhcSupabaseAdmin) return globalForDb.__lhcSupabaseAdmin;
   const url = (process.env.SUPABASE_URL || '').trim();
   const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   if (!url || !key) return null;
-  supabaseAdminInstance = createClient(url, key, {
+  const admin = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  return supabaseAdminInstance;
+  globalForDb.__lhcSupabaseAdmin = admin;
+  return admin;
 }
 
 export class DbSession {
@@ -82,12 +104,11 @@ export class DbSession {
   }
 }
 
-export const db = new Proxy({} as DbSession, {
-  get(_target, prop) {
-    const session = new DbSession(getPgPool());
-    return Reflect.get(session, prop);
-  },
-});
+const lazyPoolExecutor = {
+  query: (...args: Parameters<Pool['query']>) => getPgPool().query(...args),
+} as unknown as Pool;
+
+export const db = new DbSession(lazyPoolExecutor);
 
 export async function runInTransaction<T>(fn: (tx: DbSession) => Promise<T>): Promise<T> {
   const client = await getPgPool().connect();
@@ -127,17 +148,72 @@ export async function initializeSupabaseSchema(): Promise<void> {
     .sort();
 
   const pool = getPgPool();
+
+  // Fast migration ledger check avoids re-running heavy DDL on every serverless cold start
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  const appliedRes = await pool.query<{ version: string }>('SELECT version FROM schema_migrations');
+  const applied = new Set(appliedRes.rows.map((r) => r.version));
+
   for (const file of files) {
+    if (applied.has(file)) {
+      continue;
+    }
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
     await pool.query(sql);
+    await pool.query('INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING', [file]);
   }
 
   // Ensure private storage bucket exists if Supabase URL & Service Role Key are configured
   const admin = getSupabaseAdmin();
   if (admin) {
-    const { data: buckets } = await admin.storage.listBuckets();
-    if (buckets && !buckets.some((b) => b.name === 'admission-documents')) {
-      await admin.storage.createBucket('admission-documents', { public: false });
+    try {
+      const { data: buckets } = await admin.storage.listBuckets();
+      if (buckets && !buckets.some((b) => b.name === 'admission-documents')) {
+        await admin.storage.createBucket('admission-documents', { public: false });
+      }
+    } catch (storageErr) {
+      console.warn('[Supabase Storage Init Warning]', storageErr instanceof Error ? storageErr.message : storageErr);
     }
+  }
+}
+
+export async function ensureDatabaseReady(seedFn?: () => Promise<void>): Promise<{ ready: boolean; error: string | null }> {
+  if (globalForDb.__lhcDbReady) {
+    return { ready: true, error: null };
+  }
+
+  const status = getSupabaseConfigStatus();
+  if (!status.hasDatabaseUrl) {
+    return { ready: false, error: null };
+  }
+
+  if (!globalForDb.__lhcDbInitPromise) {
+    globalForDb.__lhcDbInitPromise = (async () => {
+      await initializeSupabaseSchema();
+      if (seedFn) {
+        await seedFn();
+      }
+      globalForDb.__lhcDbReady = true;
+    })().catch((err) => {
+      globalForDb.__lhcDbInitPromise = null;
+      globalForDb.__lhcDbReady = false;
+      throw err;
+    });
+  }
+
+  try {
+    await globalForDb.__lhcDbInitPromise;
+    return { ready: true, error: null };
+  } catch (err) {
+    return {
+      ready: false,
+      error: err instanceof Error ? err.message : 'Unable to connect to Supabase PostgreSQL.',
+    };
   }
 }

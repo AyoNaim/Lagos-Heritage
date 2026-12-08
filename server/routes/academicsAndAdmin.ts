@@ -1,12 +1,33 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import {
+  bulkResultScoreEntrySchema,
+  createStaffUserSchema,
+  formatZodFieldErrors,
+  permissionOverrideSchema,
+  timetableSlotSchema,
+  updateUserRolesSchema,
+  updateUserStatusSchema,
+} from '../../shared/contracts.ts';
+import { ROLE_CODES } from '../../shared/permissions.ts';
 import { db, runInTransaction, type DbSession } from '../db/supabase.ts';
+import {
+  canTeacherManageClassArm,
+  hasAcademicOversightPrivilege,
+  hasFinancialPrivilege,
+  hasPermission,
+} from '../lib/authorization.ts';
+import { parsePositiveIntId, sendErrorResponse } from '../lib/errors.ts';
 import {
   authenticateMiddleware,
   type AuthenticatedRequest,
+  hashPassword,
   requirePermission,
+  revokeAllUserSessions,
   writeAuditLog,
 } from '../lib/security.ts';
+import { invoiceService } from '../services/payments/invoice-service.ts';
+import { centralPaymentService } from '../services/payments/payment-service.ts';
 
 export const staffAdminRouter = Router();
 
@@ -27,7 +48,10 @@ staffAdminRouter.get(
   requirePermission('result.enter', 'attendance.manage'),
   async (req: AuthenticatedRequest, res) => {
     const teacherId = req.user!.id;
-    const isAdminOverride = req.user!.roles.includes('SUPER_ADMIN') || req.user!.roles.includes('ACADEMIC_ADMIN');
+    const isAdminOverride =
+      req.user!.roles.includes('SUPER_ADMIN') ||
+      req.user!.roles.includes('ACADEMIC_ADMIN') ||
+      req.user!.permissions.includes('result.moderate_all');
 
     try {
       const activePeriod = await db.queryOne<{ id: number; name: string; session_name: string }>(
@@ -36,7 +60,17 @@ staffAdminRouter.get(
       );
 
       if (!activePeriod) {
-        res.json({ activePeriod: null, teacherAssignments: [], students: [], scores: [] });
+        res.json({
+          activePeriod: null,
+          teacherAssignments: [],
+          formClassArms: [],
+          students: [],
+          scores: [],
+          timetable: [],
+          homework: [],
+          threads: [],
+          attendanceRecords: [],
+        });
         return;
       }
 
@@ -44,6 +78,7 @@ staffAdminRouter.get(
 
       const [
         teacherAssignments,
+        formClassArms,
         components,
         students,
         existingScores,
@@ -73,30 +108,76 @@ staffAdminRouter.get(
                ORDER BY c.level_order ASC, ca.arm_name ASC, sub.name ASC`,
               [periodId, teacherId]
             ),
-        db.query('SELECT id, code, name, max_score::FLOAT8 as max_score, sort_order, is_exam FROM assessment_components WHERE is_active = TRUE ORDER BY sort_order ASC'),
         db.query<Record<string, unknown>>(
-          `SELECT s.id, s.admission_number, s.first_name, s.last_name, s.record_origin, se.class_arm_id,
-                  c.name as class_name, ca.arm_name
-           FROM student_enrollments se
-           JOIN students s ON s.id = se.student_id
-           JOIN class_arms ca ON ca.id = se.class_arm_id
+          `SELECT ca.id, ca.arm_name, c.name as class_name
+           FROM class_arms ca
            JOIN classes c ON c.id = ca.class_id
-           WHERE se.academic_period_id = $1 AND se.status = 'ENROLLED' AND s.academic_status = 'ACTIVE'
-           ORDER BY s.last_name ASC, s.first_name ASC`,
-          [periodId]
+           WHERE $1 = TRUE OR ca.class_teacher_user_id = $2
+           ORDER BY c.level_order ASC, ca.arm_name ASC`,
+          [isAdminOverride, teacherId]
         ),
-        db.query<Record<string, unknown>>(
-          `SELECT r.student_id, r.class_arm_id, r.status as result_status,
-                  rs.id as result_subject_id, rs.subject_id, rs.total_score::FLOAT8 as total_score,
-                  rs.grade, rs.subject_remark, rs.status as subject_status
-           FROM results r
-           JOIN result_subjects rs ON rs.result_id = r.id
-           WHERE r.academic_period_id = $1`,
-          [periodId]
-        ),
+        db.query('SELECT id, code, name, max_score::FLOAT8 as max_score, sort_order, is_exam FROM assessment_components WHERE is_active = TRUE ORDER BY sort_order ASC'),
+        isAdminOverride
+          ? db.query<Record<string, unknown>>(
+              `SELECT s.id, s.admission_number, s.first_name, s.last_name, s.record_origin, se.class_arm_id,
+                      c.name as class_name, ca.arm_name
+               FROM student_enrollments se
+               JOIN students s ON s.id = se.student_id
+               JOIN class_arms ca ON ca.id = se.class_arm_id
+               JOIN classes c ON c.id = ca.class_id
+               WHERE se.academic_period_id = $1 AND se.status = 'ENROLLED' AND s.academic_status = 'ACTIVE'
+               ORDER BY s.last_name ASC, s.first_name ASC`,
+              [periodId]
+            )
+          : db.query<Record<string, unknown>>(
+              `SELECT DISTINCT s.id, s.admission_number, s.first_name, s.last_name, s.record_origin, se.class_arm_id,
+                      c.name as class_name, ca.arm_name
+               FROM student_enrollments se
+               JOIN students s ON s.id = se.student_id
+               JOIN class_arms ca ON ca.id = se.class_arm_id
+               JOIN classes c ON c.id = ca.class_id
+               WHERE se.academic_period_id = $1
+                 AND se.status = 'ENROLLED'
+                 AND s.academic_status = 'ACTIVE'
+                 AND (
+                   ca.class_teacher_user_id = $2
+                   OR EXISTS (
+                     SELECT 1 FROM teacher_assignments ta
+                     WHERE ta.class_arm_id = se.class_arm_id
+                       AND ta.academic_period_id = se.academic_period_id
+                       AND ta.teacher_user_id = $2
+                   )
+                 )
+               ORDER BY s.last_name ASC, s.first_name ASC`,
+              [periodId, teacherId]
+            ),
+        isAdminOverride
+          ? db.query<Record<string, unknown>>(
+              `SELECT r.student_id, r.class_arm_id, r.status as result_status,
+                      rs.id as result_subject_id, rs.subject_id, rs.total_score::FLOAT8 as total_score,
+                      rs.grade, rs.subject_remark, rs.status as subject_status
+               FROM results r
+               JOIN result_subjects rs ON rs.result_id = r.id
+               WHERE r.academic_period_id = $1`,
+              [periodId]
+            )
+          : db.query<Record<string, unknown>>(
+              `SELECT r.student_id, r.class_arm_id, r.status as result_status,
+                      rs.id as result_subject_id, rs.subject_id, rs.total_score::FLOAT8 as total_score,
+                      rs.grade, rs.subject_remark, rs.status as subject_status
+               FROM results r
+               JOIN result_subjects rs ON rs.result_id = r.id
+               JOIN teacher_assignments ta
+                 ON ta.class_arm_id = r.class_arm_id
+                AND ta.subject_id = rs.subject_id
+                AND ta.academic_period_id = r.academic_period_id
+                AND ta.teacher_user_id = $2
+               WHERE r.academic_period_id = $1`,
+              [periodId, teacherId]
+            ),
         isAdminOverride
           ? db.query(
-              `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name
+              `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name, sub.code as subject_code
                FROM timetables t
                JOIN class_arms ca ON ca.id = t.class_arm_id
                JOIN classes c ON c.id = ca.class_id
@@ -106,7 +187,7 @@ staffAdminRouter.get(
               [periodId]
             )
           : db.query(
-              `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name
+              `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name, sub.code as subject_code
                FROM timetables t
                JOIN class_arms ca ON ca.id = t.class_arm_id
                JOIN classes c ON c.id = ca.class_id
@@ -153,10 +234,28 @@ staffAdminRouter.get(
                ORDER BY mt.updated_at DESC`,
               [teacherId]
             ),
-        db.query(
-          'SELECT id, student_id, class_arm_id, attendance_date::TEXT as attendance_date, status, note FROM attendance_records WHERE academic_period_id = $1 ORDER BY attendance_date DESC LIMIT 100',
-          [periodId]
-        ),
+        isAdminOverride
+          ? db.query(
+              'SELECT id, student_id, class_arm_id, attendance_date::TEXT as attendance_date, status, note FROM attendance_records WHERE academic_period_id = $1 ORDER BY attendance_date DESC LIMIT 100',
+              [periodId]
+            )
+          : db.query(
+              `SELECT ar.id, ar.student_id, ar.class_arm_id, ar.attendance_date::TEXT as attendance_date, ar.status, ar.note
+               FROM attendance_records ar
+               JOIN class_arms ca ON ca.id = ar.class_arm_id
+               WHERE ar.academic_period_id = $1
+                 AND (
+                   ca.class_teacher_user_id = $2
+                   OR EXISTS (
+                     SELECT 1 FROM teacher_assignments ta
+                     WHERE ta.class_arm_id = ar.class_arm_id
+                       AND ta.academic_period_id = ar.academic_period_id
+                       AND ta.teacher_user_id = $2
+                   )
+                 )
+               ORDER BY ar.attendance_date DESC LIMIT 100`,
+              [periodId, teacherId]
+            ),
       ]);
 
       // Batch secondary lookups cleanly (no N+1)
@@ -220,6 +319,7 @@ staffAdminRouter.get(
       res.json({
         activePeriod,
         teacherAssignments,
+        formClassArms,
         components,
         students,
         scores: scoresWithComponents,
@@ -269,6 +369,25 @@ staffAdminRouter.post(
       }
 
       const periodId = Number(activePeriod.id);
+      const allowedArm = await canTeacherManageClassArm(req.user!, parsed.data.classArmId, periodId);
+      if (!allowedArm) {
+        res.status(403).json({ error: 'You are not assigned to mark attendance for this class arm.' });
+        return;
+      }
+
+      const enrolledRows = await db.query<{ student_id: number }>(
+        `SELECT student_id FROM student_enrollments
+         WHERE class_arm_id = $1 AND academic_period_id = $2 AND status = 'ENROLLED'`,
+        [parsed.data.classArmId, periodId]
+      );
+      const enrolledSet = new Set(enrolledRows.map((r) => Number(r.student_id)));
+      for (const item of parsed.data.entries) {
+        if (!enrolledSet.has(item.studentId)) {
+          res.status(400).json({ error: `Student #${item.studentId} is not actively enrolled in the selected class arm.` });
+          return;
+        }
+      }
+
       const audits: Array<{ id: number; prev: string; next: string; reason: string }> = [];
 
       await runInTransaction(async (tx) => {
@@ -361,7 +480,11 @@ staffAdminRouter.post(
       }
       const periodId = Number(activePeriod.id);
 
-      const isAdminOverride = req.user!.roles.includes('SUPER_ADMIN') || req.user!.roles.includes('ACADEMIC_ADMIN');
+      const isAdminOverride =
+        req.user!.roles.includes('SUPER_ADMIN') ||
+        req.user!.roles.includes('ACADEMIC_ADMIN') ||
+        req.user!.permissions.includes('result.moderate_all');
+
       if (!isAdminOverride) {
         const assigned = await db.queryOne(
           'SELECT id FROM teacher_assignments WHERE teacher_user_id = $1 AND class_arm_id = $2 AND subject_id = $3 AND academic_period_id = $4',
@@ -371,6 +494,16 @@ staffAdminRouter.post(
           res.status(403).json({ error: 'You are not assigned to teach this subject for this class arm.' });
           return;
         }
+      }
+
+      const studentEnrolled = await db.queryOne<{ id: number }>(
+        `SELECT id FROM student_enrollments
+         WHERE student_id = $1 AND class_arm_id = $2 AND academic_period_id = $3 AND status = 'ENROLLED'`,
+        [parsed.data.studentId, parsed.data.classArmId, periodId]
+      );
+      if (!studentEnrolled) {
+        res.status(400).json({ error: 'Student is not enrolled in the specified class arm for the active period.' });
+        return;
       }
 
       const compRows = await db.query<{ id: number; name: string; max_score: number }>(
@@ -400,6 +533,10 @@ staffAdminRouter.post(
           throw new Error('Published or locked results cannot be edited directly. Submit an audited correction request instead.');
         }
 
+        if (!isAdminOverride && resRow && ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'].includes(resRow.status)) {
+          throw new Error('Submitted or approved results are locked from teacher edits unless returned to draft by Academics.');
+        }
+
         if (!resRow) {
           const inserted = await tx.queryOne<{ id: number }>(
             `INSERT INTO results (student_id, academic_period_id, class_arm_id, status, submitted_by_user_id)
@@ -418,6 +555,10 @@ staffAdminRouter.post(
           'SELECT id, status FROM result_subjects WHERE result_id = $1 AND subject_id = $2',
           [resultId, parsed.data.subjectId]
         );
+
+        if (!isAdminOverride && rsRow && rsRow.status !== 'DRAFT') {
+          throw new Error('This subject score sheet has already been submitted and is locked from direct teacher edits.');
+        }
 
         if (!rsRow) {
           const insertedRs = await tx.queryOne<{ id: number }>(
@@ -470,6 +611,157 @@ staffAdminRouter.post(
 );
 
 staffAdminRouter.post(
+  '/teacher/scores/bulk',
+  authenticateMiddleware,
+  requirePermission('result.enter'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = bulkResultScoreEntrySchema.safeParse(req.body);
+    if (!parsed.success) {
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+      return;
+    }
+
+    const d = parsed.data;
+    const isAdminOverride =
+      req.user!.roles.includes('SUPER_ADMIN') ||
+      req.user!.roles.includes('ACADEMIC_ADMIN') ||
+      req.user!.permissions.includes('result.moderate_all');
+
+    try {
+      const allowed = await canTeacherManageClassArm(req.user!, d.classArmId, d.periodId, d.subjectId);
+      if (!allowed) {
+        res.status(403).json({ error: 'You are not assigned to teach this subject in the selected class arm.' });
+        return;
+      }
+
+      const [compRows, enrolledRows] = await Promise.all([
+        db.query<{ id: number; code: string; name: string; max_score: number }>(
+          'SELECT id, code, name, max_score::FLOAT8 as max_score FROM assessment_components WHERE is_active = TRUE'
+        ),
+        db.query<{ student_id: number }>(
+          `SELECT student_id FROM student_enrollments
+           WHERE class_arm_id = $1 AND academic_period_id = $2 AND status = 'ENROLLED'`,
+          [d.classArmId, d.periodId]
+        ),
+      ]);
+
+      const compByCode = new Map(compRows.map((c) => [c.code, c]));
+      const compById = new Map(compRows.map((c) => [String(c.id), c]));
+      const enrolledSet = new Set(enrolledRows.map((e) => Number(e.student_id)));
+
+      for (const entry of d.entries) {
+        if (!enrolledSet.has(entry.studentId)) {
+          res.status(400).json({ error: `Student #${entry.studentId} is not enrolled in this class arm for the selected term.` });
+          return;
+        }
+        for (const [key, val] of Object.entries(entry.scores)) {
+          const comp = compById.get(key) || compByCode.get(key);
+          if (!comp) {
+            res.status(400).json({ error: `Unknown assessment component "${key}".` });
+            return;
+          }
+          if (val < 0 || val > Number(comp.max_score)) {
+            res.status(400).json({ error: `${comp.name} score (${val}) exceeds maximum (${comp.max_score}).` });
+            return;
+          }
+        }
+      }
+
+      const processedCount = await runInTransaction(async (tx) => {
+        let count = 0;
+        const nextStatus = d.submitForReview ? 'SUBMITTED' : 'DRAFT';
+
+        for (const entry of d.entries) {
+          let resRow = await tx.queryOne<{ id: number; status: string }>(
+            'SELECT id, status FROM results WHERE student_id = $1 AND academic_period_id = $2',
+            [entry.studentId, d.periodId]
+          );
+
+          if (resRow && ['PUBLISHED', 'LOCKED'].includes(resRow.status)) {
+            throw new Error(`Student #${entry.studentId} result is already ${resRow.status}.`);
+          }
+          if (!isAdminOverride && resRow && resRow.status !== 'DRAFT') {
+            throw new Error(`Student #${entry.studentId} result is ${resRow.status} and cannot be edited by teacher.`);
+          }
+
+          if (!resRow) {
+            const ins = await tx.queryOne<{ id: number }>(
+              `INSERT INTO results (student_id, academic_period_id, class_arm_id, status, submitted_by_user_id)
+               VALUES ($1, $2, $3, 'DRAFT', $4) RETURNING id`,
+              [entry.studentId, d.periodId, d.classArmId, req.user!.id]
+            );
+            resRow = { id: Number(ins!.id), status: 'DRAFT' };
+          }
+
+          const resultId = Number(resRow.id);
+          const resolvedComponents: Array<{ componentId: number; score: number }> = [];
+          for (const [k, val] of Object.entries(entry.scores)) {
+            const comp = compById.get(k) || compByCode.get(k);
+            if (comp) resolvedComponents.push({ componentId: Number(comp.id), score: val });
+          }
+          const total = resolvedComponents.reduce((sum, s) => sum + s.score, 0);
+          const grade = await resolveGrade(tx, total);
+
+          let rsRow = await tx.queryOne<{ id: number; status: string }>(
+            'SELECT id, status FROM result_subjects WHERE result_id = $1 AND subject_id = $2',
+            [resultId, d.subjectId]
+          );
+          if (!isAdminOverride && rsRow && rsRow.status !== 'DRAFT') {
+            throw new Error(`Subject score sheet for student #${entry.studentId} is already ${rsRow.status}.`);
+          }
+
+          if (!rsRow) {
+            const insRs = await tx.queryOne<{ id: number }>(
+              `INSERT INTO result_subjects (result_id, subject_id, total_score, grade, subject_remark, teacher_user_id, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+              [resultId, d.subjectId, total, grade, entry.subjectRemark || null, req.user!.id, nextStatus]
+            );
+            rsRow = { id: Number(insRs!.id), status: nextStatus };
+          } else {
+            await tx.execute(
+              'UPDATE result_subjects SET total_score = $1, grade = $2, subject_remark = $3, status = $4 WHERE id = $5',
+              [total, grade, entry.subjectRemark || null, nextStatus, Number(rsRow.id)]
+            );
+          }
+
+          for (const item of resolvedComponents) {
+            await tx.execute(
+              `INSERT INTO assessment_scores (result_subject_id, component_id, score)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (result_subject_id, component_id) DO UPDATE SET score = EXCLUDED.score`,
+              [Number(rsRow.id), item.componentId, item.score]
+            );
+          }
+
+          if (d.submitForReview) {
+            await tx.execute(
+              `UPDATE results SET status = 'SUBMITTED', submitted_by_user_id = $1, updated_at = NOW() WHERE id = $2`,
+              [req.user!.id, resultId]
+            );
+          }
+          count += 1;
+        }
+        return count;
+      });
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: d.submitForReview ? 'BULK_RESULTS_SUBMITTED' : 'BULK_RESULTS_DRAFT_SAVED',
+        entityType: 'class_arm',
+        entityId: d.classArmId,
+        newValue: `Subject:${d.subjectId} Students:${processedCount}`,
+      });
+
+      res.json({ processedCount, status: d.submitForReview ? 'SUBMITTED' : 'DRAFT' });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.post(
   '/teacher/assignments',
   authenticateMiddleware,
   requirePermission('result.enter'),
@@ -496,6 +788,13 @@ staffAdminRouter.post(
         res.status(400).json({ error: 'No active academic period.' });
         return;
       }
+      const periodId = Number(activePeriod.id);
+
+      const allowed = await canTeacherManageClassArm(req.user!, parsed.data.classArmId, periodId, parsed.data.subjectId);
+      if (!allowed) {
+        res.status(403).json({ error: 'You are not assigned to teach this subject in the selected class arm.' });
+        return;
+      }
 
       const inserted = await db.queryOne<{ id: number }>(
         `INSERT INTO assignments (class_arm_id, subject_id, academic_period_id, teacher_user_id, title, instructions, due_date, max_points)
@@ -503,7 +802,7 @@ staffAdminRouter.post(
         [
           parsed.data.classArmId,
           parsed.data.subjectId,
-          Number(activePeriod.id),
+          periodId,
           req.user!.id,
           parsed.data.title,
           parsed.data.instructions,
@@ -528,7 +827,36 @@ staffAdminRouter.post(
     const subId = Number(req.params.id);
     const score = Number(req.body?.score ?? 0);
     const feedback = String(req.body?.feedback || '').trim();
+    if (!Number.isFinite(score) || score < 0) {
+      res.status(400).json({ error: 'Score must be a valid non-negative number.' });
+      return;
+    }
+
     try {
+      const subRow = await db.queryOne<{ teacher_user_id: number; max_points: number }>(
+        `SELECT a.teacher_user_id, a.max_points
+         FROM assignment_submissions s
+         JOIN assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1`,
+        [subId]
+      );
+      if (!subRow) {
+        res.status(404).json({ error: 'Assignment submission not found.' });
+        return;
+      }
+
+      const isAdminOverride =
+        req.user!.roles.includes('SUPER_ADMIN') || req.user!.permissions.includes('result.moderate_all');
+      if (!isAdminOverride && Number(subRow.teacher_user_id) !== req.user!.id) {
+        res.status(403).json({ error: 'You are not authorised to grade submissions for another teacher’s assignment.' });
+        return;
+      }
+
+      if (score > Number(subRow.max_points)) {
+        res.status(400).json({ error: `Score (${score}) cannot exceed maximum assignment points (${subRow.max_points}).` });
+        return;
+      }
+
       await db.execute(
         `UPDATE assignment_submissions SET score = $1, teacher_feedback = $2, status = 'GRADED', graded_at = NOW() WHERE id = $3`,
         [score, feedback, subId]
@@ -551,6 +879,11 @@ staffAdminRouter.get('/admin/overview', authenticateMiddleware, async (req: Auth
     return;
   }
 
+  const canSeeFinance = hasFinancialPrivilege(user) || hasPermission(user, 'finance.summary.read');
+  const canSeeAdmissions = hasPermission(user, 'admission.review', 'admission.approve', 'admission.enrol');
+  const canSeeResultApprovals = hasPermission(user, 'result.approve', 'result.publish');
+  const canSeeStudentRegistry = hasAcademicOversightPrivilege(user) || hasPermission(user, 'student.update', 'student.archive');
+
   try {
     const [
       metrics,
@@ -560,6 +893,7 @@ staffAdminRouter.get('/admin/overview', authenticateMiddleware, async (req: Auth
       pendingProfileCorrections,
       recentPayments,
       upcomingEvents,
+      teacherStats,
     ] = await Promise.all([
       db.queryOne<{
         active_students: number;
@@ -574,51 +908,80 @@ staffAdminRouter.get('/admin/overview', authenticateMiddleware, async (req: Auth
                 total_billed::FLOAT8 as total_billed, total_collected::FLOAT8 as total_collected
          FROM v_institutional_metrics`
       ),
-      db.query(
-        `SELECT class_id, class_name, SUM(active_population)::INTEGER as student_count
-         FROM v_class_populations
-         GROUP BY class_id, class_name, level_order
-         ORDER BY level_order ASC`
-      ),
-      db.queryOne(
-        `SELECT
-           SUM(CASE WHEN status IN ('SUBMITTED', 'UNDER_REVIEW', 'INFORMATION_REQUIRED') THEN 1 ELSE 0 END)::INTEGER as pending_review,
-           SUM(CASE WHEN status IN ('ACCEPTED', 'ENROLMENT_PENDING') THEN 1 ELSE 0 END)::INTEGER as awaiting_enrolment,
-           COUNT(*)::INTEGER as total_applications
-         FROM admission_applications`
-      ),
-      db.queryOne<{ cnt: number }>(
-        `SELECT COUNT(*)::INTEGER as cnt FROM results WHERE status IN ('SUBMITTED', 'UNDER_REVIEW')`
-      ),
-      db.queryOne<{ cnt: number }>(
-        `SELECT COUNT(*)::INTEGER as cnt FROM profile_correction_requests WHERE status = 'PENDING'`
-      ),
-      db.query(
-        `SELECT pt.*, pt.amount::FLOAT8 as amount, s.first_name, s.last_name, s.admission_number
-         FROM payment_transactions pt
-         LEFT JOIN students s ON s.id = pt.student_id
-         ORDER BY pt.created_at DESC LIMIT 8`
-      ),
+      canSeeStudentRegistry || canSeeAdmissions
+        ? db.query(
+            `SELECT class_id, class_name, SUM(active_population)::INTEGER as student_count
+             FROM v_class_populations
+             GROUP BY class_id, class_name, level_order
+             ORDER BY level_order ASC`
+          )
+        : Promise.resolve([]),
+      canSeeAdmissions
+        ? db.queryOne(
+            `SELECT
+               SUM(CASE WHEN status IN ('SUBMITTED', 'UNDER_REVIEW', 'INFORMATION_REQUIRED') THEN 1 ELSE 0 END)::INTEGER as pending_review,
+               SUM(CASE WHEN status IN ('ACCEPTED', 'ENROLMENT_PENDING') THEN 1 ELSE 0 END)::INTEGER as awaiting_enrolment,
+               COUNT(*)::INTEGER as total_applications
+             FROM admission_applications`
+          )
+        : Promise.resolve(null),
+      canSeeResultApprovals
+        ? db.queryOne<{ cnt: number }>(
+            `SELECT COUNT(*)::INTEGER as cnt FROM results WHERE status IN ('SUBMITTED', 'UNDER_REVIEW')`
+          )
+        : Promise.resolve(null),
+      canSeeStudentRegistry
+        ? db.queryOne<{ cnt: number }>(
+            `SELECT COUNT(*)::INTEGER as cnt FROM profile_correction_requests WHERE status = 'PENDING'`
+          )
+        : Promise.resolve(null),
+      canSeeFinance
+        ? db.query(
+            `SELECT pt.*, pt.amount::FLOAT8 as amount, s.first_name, s.last_name, s.admission_number
+             FROM payment_transactions pt
+             LEFT JOIN students s ON s.id = pt.student_id
+             ORDER BY pt.created_at DESC LIMIT 8`
+          )
+        : Promise.resolve([]),
       db.query("SELECT * FROM events WHERE status = 'PUBLISHED' ORDER BY event_date ASC LIMIT 5"),
+      user.roles.includes('TEACHER')
+        ? db.queryOne<{ assigned_subjects: number; form_arms: number }>(
+            `SELECT
+               (SELECT COUNT(*)::INTEGER FROM teacher_assignments ta JOIN academic_periods ap ON ap.id = ta.academic_period_id WHERE ta.teacher_user_id = $1 AND ap.is_active = TRUE) as assigned_subjects,
+               (SELECT COUNT(*)::INTEGER FROM class_arms ca WHERE ca.class_teacher_user_id = $1) as form_arms`,
+            [user.id]
+          )
+        : Promise.resolve(null),
     ]);
 
-    const totalBilled = Number(metrics?.total_billed || 0);
-    const totalCollected = Number(metrics?.total_collected || 0);
+    const totalBilled = canSeeFinance ? Number(metrics?.total_billed || 0) : 0;
+    const totalCollected = canSeeFinance ? Number(metrics?.total_collected || 0) : 0;
 
     res.json({
       totalStudents: Number(metrics?.active_students || 0),
       activeStaff: Number(metrics?.active_staff || 0),
       studentsByClass: classPopulations,
-      admissionCounts: admissionCounts || { pending_review: 0, awaiting_enrolment: 0, total_applications: 0 },
-      financeSummary: {
-        total_billed: totalBilled,
-        total_collected: totalCollected,
-        total_outstanding: Math.max(0, totalBilled - totalCollected),
-      },
-      pendingResultApprovals: Number(pendingResultApprovals?.cnt || 0),
-      pendingProfileCorrections: Number(pendingProfileCorrections?.cnt || 0),
-      recentPayments,
+      admissionCounts: canSeeAdmissions
+        ? admissionCounts || { pending_review: 0, awaiting_enrolment: 0, total_applications: 0 }
+        : null,
+      financeSummary: canSeeFinance
+        ? {
+            total_billed: totalBilled,
+            total_collected: totalCollected,
+            total_outstanding: Math.max(0, totalBilled - totalCollected),
+          }
+        : null,
+      pendingResultApprovals: canSeeResultApprovals ? Number(pendingResultApprovals?.cnt || 0) : null,
+      pendingProfileCorrections: canSeeStudentRegistry ? Number(pendingProfileCorrections?.cnt || 0) : null,
+      recentPayments: canSeeFinance ? recentPayments : [],
       upcomingEvents,
+      teacherStats,
+      capabilities: {
+        canSeeFinance,
+        canSeeAdmissions,
+        canSeeResultApprovals,
+        canSeeStudentRegistry,
+      },
     });
   } catch (err) {
     console.error('[Admin Overview Error]', err);
@@ -630,8 +993,15 @@ staffAdminRouter.get('/admin/overview', authenticateMiddleware, async (req: Auth
 staffAdminRouter.get(
   '/admin/classes',
   authenticateMiddleware,
-  requirePermission('student.read', 'settings.manage'),
-  async (_req, res) => {
+  async (req: AuthenticatedRequest, res) => {
+    if (
+      !hasAcademicOversightPrivilege(req.user) &&
+      !hasPermission(req.user, 'student.create', 'student.update', 'student.archive', 'user.manage')
+    ) {
+      res.status(403).json({ error: 'Academic or Registry administration permission required to view institutional class directories.' });
+      return;
+    }
+
     try {
       const [armPopulations, enrolledStudents, teacherAssignments, staffDirectory] = await Promise.all([
         db.query('SELECT * FROM v_class_populations ORDER BY level_order ASC, arm_name ASC'),
@@ -676,17 +1046,37 @@ staffAdminRouter.get(
   }
 );
 
-// Student Records & Identity Integrity (with SQL Pagination & Search)
-staffAdminRouter.get('/admin/students', authenticateMiddleware, requirePermission('student.read'), async (req, res) => {
+// Student Records & Identity Integrity (with SQL Pagination & Role-Based Scoping)
+staffAdminRouter.get('/admin/students', authenticateMiddleware, requirePermission('student.read'), async (req: AuthenticatedRequest, res) => {
+  const user = req.user!;
   const search = String(req.query.q || '').trim().toLowerCase();
   const classArmId = Number(req.query.classArmId || 0);
   const page = Math.max(1, Number(req.query.page || 1));
   const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize || 25)));
   const offset = (page - 1) * pageSize;
 
+  const hasSchoolWideStudentAccess =
+    hasAcademicOversightPrivilege(user) ||
+    hasFinancialPrivilege(user) ||
+    hasPermission(user, 'admission.review', 'admission.enrol', 'student.update', 'student.archive');
+
   try {
     const whereClauses: string[] = [];
     const params: unknown[] = [];
+
+    if (!hasSchoolWideStudentAccess) {
+      params.push(user.id);
+      const tParam = params.length;
+      whereClauses.push(
+        `se.class_arm_id IN (
+          SELECT ca2.id FROM class_arms ca2 WHERE ca2.class_teacher_user_id = $${tParam}
+          UNION
+          SELECT ta2.class_arm_id FROM teacher_assignments ta2
+          JOIN academic_periods ap2 ON ap2.id = ta2.academic_period_id AND ap2.is_active = TRUE
+          WHERE ta2.teacher_user_id = $${tParam}
+        )`
+      );
+    }
 
     if (search) {
       params.push(`%${search}%`);
@@ -1232,32 +1622,17 @@ staffAdminRouter.post(
         res.status(400).json({ error: 'No active academic period.' });
         return;
       }
-      const periodId = Number(activePeriod.id);
 
-      const count = await runInTransaction(async (tx) => {
-        await tx.execute(
-          `INSERT INTO fee_schedules (fee_category_id, class_id, academic_period_id, amount, due_date)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (fee_category_id, class_id, academic_period_id) DO UPDATE SET amount = EXCLUDED.amount, due_date = EXCLUDED.due_date`,
-          [parsed.data.feeCategoryId, parsed.data.classId, periodId, parsed.data.amount, parsed.data.dueDate]
-        );
-
-        const students = await tx.query<{ student_id: number }>(
-          `SELECT se.student_id FROM student_enrollments se
-           JOIN class_arms ca ON ca.id = se.class_arm_id
-           WHERE ca.class_id = $1 AND se.academic_period_id = $2 AND se.status = 'ENROLLED'`,
-          [parsed.data.classId, periodId]
-        );
-
-        for (const st of students) {
-          await tx.execute(
-            `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_period_id, description, amount_due, due_date, status)
-             VALUES ($1, $2, $3, $4, $5, $6, 'UNPAID')`,
-            [Number(st.student_id), parsed.data.feeCategoryId, periodId, parsed.data.description, parsed.data.amount, parsed.data.dueDate]
-          );
-        }
-
-        return students.length;
+      const result = await invoiceService.assignAdditionalOrTuitionCharge({
+        feeCategoryId: parsed.data.feeCategoryId,
+        targetScope: 'CLASS',
+        classId: parsed.data.classId,
+        academicPeriodId: Number(activePeriod.id),
+        amount: parsed.data.amount,
+        dueDate: parsed.data.dueDate,
+        description: parsed.data.description,
+        isMandatory: true,
+        actorUserId: req.user!.id,
       });
 
       await writeAuditLog({
@@ -1266,13 +1641,16 @@ staffAdminRouter.post(
         action: 'FEE_OBLIGATIONS_ASSIGNED_TO_CLASS',
         entityType: 'class',
         entityId: parsed.data.classId,
-        newValue: `${parsed.data.description} (NGN ${parsed.data.amount} x ${count} students)`,
+        newValue: `${parsed.data.description} (NGN ${parsed.data.amount} x ${result.assignedCount} students)`,
       });
 
-      res.status(201).json({ assignedCount: count, message: `Fee assigned to ${count} enrolled students.` });
+      res.status(201).json({
+        assignedCount: result.assignedCount,
+        skippedDuplicates: result.skippedDuplicates,
+        message: `Fee and invoices assigned to ${result.assignedCount} enrolled students.`,
+      });
     } catch (err) {
-      console.error('[Assign Fee Error]', err);
-      res.status(500).json({ error: 'Unable to assign fee obligations.' });
+      sendErrorResponse(res, err, req.requestId);
     }
   }
 );
@@ -1296,107 +1674,23 @@ staffAdminRouter.post(
     }
 
     try {
-      const ob = await db.queryOne<{
-        id: number;
-        student_id: number;
-        amount_due: number;
-        discount_amount: number;
-        amount_paid: number;
-        category_name: string;
-      }>(
-        `SELECT o.id, o.student_id, o.amount_due::FLOAT8 as amount_due, o.discount_amount::FLOAT8 as discount_amount,
-                o.amount_paid::FLOAT8 as amount_paid, fc.name as category_name
-         FROM student_fee_obligations o
-         JOIN fee_categories fc ON fc.id = o.fee_category_id WHERE o.id = $1`,
-        [parsed.data.obligationId]
-      );
-      if (!ob) {
-        res.status(404).json({ error: 'Fee obligation not found.' });
-        return;
-      }
-
-      const netDue = Number(ob.amount_due) - Number(ob.discount_amount);
-      const outstanding = Math.max(0, netDue - Number(ob.amount_paid));
-      if (parsed.data.amount > outstanding) {
-        res.status(400).json({ error: `Reconciliation amount exceeds outstanding balance (NGN ${outstanding}).` });
-        return;
-      }
-
-      const result = await runInTransaction(async (tx) => {
-        const internalRef = `LHC-MAN-${Date.now()}`;
-        const insertedTx = await tx.queryOne<{ id: number }>(
-          `INSERT INTO payment_transactions (
-            internal_ref, purpose_type, obligation_id, student_id, initiated_by_user_id,
-            payment_category, amount, gateway, payment_method, status, gateway_message, verified_at
-          ) VALUES ($1, 'STUDENT_FEE', $2, $3, $4, $5, $6, 'MANUAL_RECONCILIATION', $7, 'VERIFIED', $8, NOW())
-          RETURNING id`,
-          [
-            internalRef,
-            parsed.data.obligationId,
-            Number(ob.student_id),
-            req.user!.id,
-            ob.category_name,
-            parsed.data.amount,
-            parsed.data.method,
-            `Manually reconciled (${parsed.data.reference})`,
-          ]
-        );
-        const txId = Number(insertedTx!.id);
-
-        const newPaid = Number(ob.amount_paid) + parsed.data.amount;
-        const nextStatus = newPaid >= netDue ? 'PAID' : 'PARTIALLY_PAID';
-        await tx.execute('UPDATE student_fee_obligations SET amount_paid = $1, status = $2 WHERE id = $3', [
-          newPaid,
-          nextStatus,
-          parsed.data.obligationId,
-        ]);
-
-        await tx.execute(
-          `INSERT INTO financial_adjustments (obligation_id, transaction_id, adjustment_type, amount, method, reference, evidence_note, performed_by_user_id)
-           VALUES ($1, $2, 'MANUAL_RECONCILIATION', $3, $4, $5, $6, $7)`,
-          [
-            parsed.data.obligationId,
-            txId,
-            parsed.data.amount,
-            parsed.data.method,
-            parsed.data.reference,
-            parsed.data.evidenceNote,
-            req.user!.id,
-          ]
-        );
-
-        const receiptNumber = `LHC-RCP-${new Date().getFullYear()}-${String(txId).padStart(5, '0')}`;
-        await tx.execute(
-          `INSERT INTO receipts (receipt_number, transaction_id, student_id, payer_name, payment_category, amount, internal_ref)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            receiptNumber,
-            txId,
-            Number(ob.student_id),
-            `Bursary Reconciliation (${req.user!.fullName})`,
-            ob.category_name,
-            parsed.data.amount,
-            internalRef,
-          ]
-        );
-
-        return { txId, receiptNumber, internalRef };
-      });
-
-      await writeAuditLog({
+      const result = await centralPaymentService.recordManualBankPayment({
+        obligationId: parsed.data.obligationId,
+        amount: parsed.data.amount,
+        method: parsed.data.method,
+        reference: parsed.data.reference,
+        evidenceNote: parsed.data.evidenceNote,
         actorUserId: req.user!.id,
         actorName: req.user!.fullName,
-        action: 'MANUAL_PAYMENT_RECONCILED',
-        entityType: 'payment_transaction',
-        entityId: result.txId,
-        newValue: `${parsed.data.method} Ref:${parsed.data.reference} NGN ${parsed.data.amount}`,
-        reason: parsed.data.evidenceNote,
       });
 
-      res.status(201).json({ receiptNumber: result.receiptNumber, internalRef: result.internalRef });
+      res.status(201).json({
+        receiptNumber: result.receiptNumber,
+        internalRef: result.internalRef,
+        invoiceId: result.invoiceId,
+      });
     } catch (err) {
-      console.error('[Manual Reconcile Error]', err);
-      res.status(500).json({ error: 'Unable to reconcile payment.' });
+      sendErrorResponse(res, err, req.requestId);
     }
   }
 );
@@ -1405,7 +1699,7 @@ staffAdminRouter.post(
 staffAdminRouter.get(
   '/admin/academics',
   authenticateMiddleware,
-  requirePermission('student.read', 'timetable.manage', 'settings.manage'),
+  requirePermission('timetable.manage', 'settings.manage', 'result.approve', 'result.publish', 'content.publish'),
   async (_req, res) => {
     try {
       const [settings, sessions, periods, classes, classArms, subjects, teachers, components, gradingScales, timetables] =
@@ -1459,58 +1753,74 @@ staffAdminRouter.post(
   authenticateMiddleware,
   requirePermission('timetable.manage'),
   async (req: AuthenticatedRequest, res) => {
-    const schema = z.object({
-      classArmId: z.number().int().positive(),
-      subjectId: z.number().int().positive(),
-      teacherUserId: z.number().int().positive(),
-      dayOfWeek: z.enum(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']),
-      periodNumber: z.number().int().min(1).max(9),
-      startTime: z.string().min(4).max(10),
-      endTime: z.string().min(4).max(10),
-      venue: z.string().trim().min(2).max(60),
-    });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid timetable entry.' });
-      return;
-    }
-
     try {
       const activePeriod = await db.queryOne<{ id: number }>(
         'SELECT id FROM academic_periods WHERE is_active = TRUE LIMIT 1'
       );
-      if (!activePeriod) {
+      if (!activePeriod && !req.body?.periodId) {
         res.status(400).json({ error: 'No active academic period.' });
         return;
       }
-      const periodId = Number(activePeriod.id);
+
+      const normalizedInput = {
+        ...req.body,
+        periodId: Number(req.body?.periodId || activePeriod!.id),
+      };
+      const parsed = timetableSlotSchema.safeParse(normalizedInput);
+      if (!parsed.success) {
+        const formatted = formatZodFieldErrors(parsed.error);
+        res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+        return;
+      }
+
       const d = parsed.data;
+      const periodId = d.periodId;
+
+      const eligibleTeacher = await db.queryOne<{ id: number; status: string }>(
+        `SELECT u.id, u.status
+         FROM users u
+         JOIN user_roles ur ON ur.user_id = u.id
+         JOIN roles r ON r.id = ur.role_id
+         WHERE u.id = $1 AND r.code IN ('TEACHER', 'ACADEMIC_ADMIN', 'SUPER_ADMIN')
+         LIMIT 1`,
+        [d.teacherUserId]
+      );
+      if (!eligibleTeacher || eligibleTeacher.status !== 'ACTIVE') {
+        res.status(400).json({ error: 'Selected teacher account is not active or lacks teaching/academic role.' });
+        return;
+      }
 
       const [classClash, teacherClash, venueClash] = await Promise.all([
         db.queryOne(
-          'SELECT id FROM timetables WHERE academic_period_id = $1 AND class_arm_id = $2 AND day_of_week = $3 AND period_number = $4',
-          [periodId, d.classArmId, d.dayOfWeek, d.periodNumber]
+          `SELECT id FROM timetables
+           WHERE academic_period_id = $1 AND class_arm_id = $2 AND day_of_week = $3
+             AND (period_number = $4 OR (start_time < $5 AND end_time > $6))`,
+          [periodId, d.classArmId, d.dayOfWeek, d.periodNumber, d.endTime, d.startTime]
         ),
         db.queryOne(
-          'SELECT id FROM timetables WHERE academic_period_id = $1 AND teacher_user_id = $2 AND day_of_week = $3 AND period_number = $4',
-          [periodId, d.teacherUserId, d.dayOfWeek, d.periodNumber]
+          `SELECT id FROM timetables
+           WHERE academic_period_id = $1 AND teacher_user_id = $2 AND day_of_week = $3
+             AND (period_number = $4 OR (start_time < $5 AND end_time > $6))`,
+          [periodId, d.teacherUserId, d.dayOfWeek, d.periodNumber, d.endTime, d.startTime]
         ),
         db.queryOne(
-          'SELECT id FROM timetables WHERE academic_period_id = $1 AND venue = $2 AND day_of_week = $3 AND period_number = $4',
-          [periodId, d.venue, d.dayOfWeek, d.periodNumber]
+          `SELECT id FROM timetables
+           WHERE academic_period_id = $1 AND LOWER(venue) = LOWER($2) AND day_of_week = $3
+             AND (period_number = $4 OR (start_time < $5 AND end_time > $6))`,
+          [periodId, d.venue, d.dayOfWeek, d.periodNumber, d.endTime, d.startTime]
         ),
       ]);
 
       if (classClash) {
-        res.status(409).json({ error: 'Timetable conflict: This class arm already has a lesson scheduled at this day and period.' });
+        res.status(409).json({ error: 'Timetable conflict: This class arm already has an overlapping lesson at this time or period.' });
         return;
       }
       if (teacherClash) {
-        res.status(409).json({ error: 'Timetable conflict: Selected teacher is already assigned to another class at this period.' });
+        res.status(409).json({ error: 'Timetable conflict: Selected teacher is already scheduled in another class during this period or time window.' });
         return;
       }
       if (venueClash) {
-        res.status(409).json({ error: `Timetable conflict: ${d.venue} is already booked during this period.` });
+        res.status(409).json({ error: `Timetable conflict: ${d.venue} is already booked during this period or overlapping time.` });
         return;
       }
 
@@ -1527,13 +1837,46 @@ staffAdminRouter.post(
         action: 'TIMETABLE_SLOT_CREATED',
         entityType: 'timetable',
         entityId: String(id),
-        newValue: `${d.dayOfWeek} P${d.periodNumber} (${d.venue})`,
+        newValue: `${d.dayOfWeek} P${d.periodNumber} ${d.startTime}-${d.endTime} (${d.venue})`,
       });
 
       res.status(201).json({ id, message: 'Timetable slot scheduled with zero conflicts.' });
     } catch (err) {
-      console.error('[Timetable Create Error]', err);
-      res.status(500).json({ error: 'Unable to schedule timetable slot.' });
+      sendErrorResponse(res, err, req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.delete(
+  '/admin/academics/timetables/:id',
+  authenticateMiddleware,
+  requirePermission('timetable.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const slotId = parsePositiveIntId(req.params.id, 'timetable slot ID');
+      const existing = await db.queryOne<{ id: number; day_of_week: string; period_number: number; venue: string }>(
+        'SELECT id, day_of_week, period_number, venue FROM timetables WHERE id = $1',
+        [slotId]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Timetable slot not found.' });
+        return;
+      }
+
+      await db.execute('DELETE FROM timetables WHERE id = $1', [slotId]);
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: 'TIMETABLE_SLOT_DELETED',
+        entityType: 'timetable',
+        entityId: String(slotId),
+        previousValue: `${existing.day_of_week} P${existing.period_number} (${existing.venue})`,
+      });
+
+      res.json({ message: 'Timetable slot removed.' });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
     }
   }
 );
@@ -1705,6 +2048,11 @@ staffAdminRouter.get(
   async (req: AuthenticatedRequest, res) => {
     const kind = req.query.type === 'finance' ? 'finance' : 'students';
 
+    if (kind === 'finance' && !hasFinancialPrivilege(req.user)) {
+      res.status(403).json({ error: 'Bursar / Finance authorization required to export financial ledgers.' });
+      return;
+    }
+
     try {
       await writeAuditLog({
         actorUserId: req.user!.id,
@@ -1776,6 +2124,352 @@ staffAdminRouter.get(
     } catch (err) {
       console.error('[Report Export Error]', err);
       res.status(500).json({ error: 'Unable to export report.' });
+    }
+  }
+);
+
+// =========================================================================
+// Staff, Roles & Granular Permission Override Management (SUPER_ADMIN / user.manage)
+// =========================================================================
+
+staffAdminRouter.get(
+  '/admin/users',
+  authenticateMiddleware,
+  requirePermission('user.manage'),
+  async (_req, res) => {
+    try {
+      const [users, roles, permissions, overrides] = await Promise.all([
+        db.query<Record<string, unknown>>(
+          `SELECT u.id, u.email, u.username, u.full_name, u.phone, u.status, u.last_login_at, u.created_at,
+                  sp.staff_code, sp.department, sp.designation, sp.staff_category, sp.employment_status,
+                  COALESCE(ARRAY_AGG(DISTINCT r.code) FILTER (WHERE r.code IS NOT NULL), '{}') as roles
+           FROM users u
+           LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+           LEFT JOIN user_roles ur ON ur.user_id = u.id
+           LEFT JOIN roles r ON r.id = ur.role_id
+           WHERE sp.id IS NOT NULL OR EXISTS (
+             SELECT 1 FROM user_roles ur2 JOIN roles r2 ON r2.id = ur2.role_id
+             WHERE ur2.user_id = u.id AND r2.code = ANY($1::text[])
+           )
+           GROUP BY u.id, sp.id
+           ORDER BY u.id ASC`,
+          [ROLE_CODES.filter((c) => !['STUDENT', 'GUARDIAN', 'APPLICANT'].includes(c))]
+        ),
+        db.query('SELECT id, code, name, description FROM roles ORDER BY id ASC'),
+        db.query('SELECT id, code, description FROM permissions ORDER BY code ASC'),
+        db.query(
+          `SELECT upo.id, upo.user_id, upo.effect, upo.reason, upo.expires_at, upo.created_at,
+                  p.code as permission_code, u.full_name as granted_by_name
+           FROM user_permission_overrides upo
+           JOIN permissions p ON p.id = upo.permission_id
+           LEFT JOIN users u ON u.id = upo.granted_by
+           ORDER BY upo.created_at DESC`
+        ),
+      ]);
+
+      const overrideMap = new Map<number, Array<Record<string, unknown>>>();
+      for (const ov of overrides) {
+        const uid = Number(ov.user_id);
+        if (!overrideMap.has(uid)) overrideMap.set(uid, []);
+        overrideMap.get(uid)!.push(ov);
+      }
+
+      const enrichedUsers = users.map((u) => ({
+        ...u,
+        overrides: overrideMap.get(Number(u.id)) || [],
+      }));
+
+      res.json({ users: enrichedUsers, roles, permissions });
+    } catch (err) {
+      sendErrorResponse(res, err, _req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.post(
+  '/admin/users',
+  authenticateMiddleware,
+  requirePermission('user.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = createStaffUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+      return;
+    }
+
+    const d = parsed.data;
+    if (d.roles.includes('SUPER_ADMIN') && !req.user!.roles.includes('SUPER_ADMIN')) {
+      res.status(403).json({ error: 'Only an existing SUPER_ADMIN may provision another SUPER_ADMIN.' });
+      return;
+    }
+
+    try {
+      const createdId = await runInTransaction(async (tx) => {
+        const dup = await tx.queryOne<{ id: number }>(
+          'SELECT id FROM users WHERE lower(email) = $1 OR lower(username) = $2 LIMIT 1',
+          [d.email.toLowerCase(), d.username.toLowerCase()]
+        );
+        if (dup) throw new Error('Email or username is already registered.');
+
+        const insertedUser = await tx.queryOne<{ id: number }>(
+          `INSERT INTO users (email, username, full_name, phone, password_hash, email_verified, status, record_origin)
+           VALUES ($1, $2, $3, $4, $5, TRUE, 'ACTIVE', 'PRODUCTION') RETURNING id`,
+          [d.email.toLowerCase(), d.username, d.fullName, d.phone || null, hashPassword(d.password)]
+        );
+        const uid = Number(insertedUser!.id);
+
+        for (const rCode of d.roles) {
+          const rRow = await tx.queryOne<{ id: number }>('SELECT id FROM roles WHERE code = $1', [rCode]);
+          if (rRow) {
+            await tx.execute('INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [
+              uid,
+              Number(rRow.id),
+            ]);
+          }
+        }
+
+        await tx.execute(
+          `INSERT INTO staff_profiles (
+            user_id, staff_code, department, designation, staff_category, qualification,
+            employment_status, bio, is_public_leadership, leadership_rank, record_origin
+          ) VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', $7, $8, 50, 'PRODUCTION')`,
+          [
+            uid,
+            d.staffCode,
+            d.department,
+            d.designation,
+            d.staffCategory,
+            d.qualification,
+            d.bio || null,
+            Boolean(d.isPublicLeadership),
+          ]
+        );
+
+        return uid;
+      });
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: 'STAFF_USER_CREATED',
+        entityType: 'user',
+        entityId: createdId,
+        newValue: `${d.fullName} Roles:[${d.roles.join(',')}]`,
+      });
+
+      res.status(201).json({ id: createdId, message: 'Staff account created with assigned roles.' });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.patch(
+  '/admin/users/:id/roles',
+  authenticateMiddleware,
+  requirePermission('user.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = updateUserRolesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+      return;
+    }
+
+    try {
+      const targetUserId = parsePositiveIntId(req.params.id, 'user ID');
+      if (targetUserId === req.user!.id) {
+        res.status(403).json({ error: 'Self-role modification is blocked for security governance. Another SUPER_ADMIN must perform this change.' });
+        return;
+      }
+
+      if (parsed.data.roles.includes('SUPER_ADMIN') && !req.user!.roles.includes('SUPER_ADMIN')) {
+        res.status(403).json({ error: 'Only SUPER_ADMIN may grant SUPER_ADMIN role.' });
+        return;
+      }
+
+      const prevRoles = await db.query<{ code: string }>(
+        'SELECT r.code FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1',
+        [targetUserId]
+      );
+      const prevRoleList = prevRoles.map((r) => r.code);
+      if (prevRoleList.length === 0) {
+        const exists = await db.queryOne('SELECT id FROM users WHERE id = $1', [targetUserId]);
+        if (!exists) {
+          res.status(404).json({ error: 'User account not found.' });
+          return;
+        }
+      }
+
+      if (prevRoleList.includes('SUPER_ADMIN') && !parsed.data.roles.includes('SUPER_ADMIN')) {
+        const superCount = await db.queryOne<{ cnt: number }>(
+          `SELECT COUNT(DISTINCT ur.user_id)::INTEGER as cnt
+           FROM user_roles ur
+           JOIN roles r ON r.id = ur.role_id
+           JOIN users u ON u.id = ur.user_id
+           WHERE r.code = 'SUPER_ADMIN' AND u.status = 'ACTIVE'`
+        );
+        if (Number(superCount?.cnt || 0) <= 1) {
+          res.status(400).json({ error: 'Cannot remove SUPER_ADMIN from the sole remaining active Proprietor / System Owner.' });
+          return;
+        }
+      }
+
+      await runInTransaction(async (tx) => {
+        await tx.execute('DELETE FROM user_roles WHERE user_id = $1', [targetUserId]);
+        for (const rCode of parsed.data.roles) {
+          const rRow = await tx.queryOne<{ id: number }>('SELECT id FROM roles WHERE code = $1', [rCode]);
+          if (rRow) {
+            await tx.execute('INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)', [
+              targetUserId,
+              Number(rRow.id),
+            ]);
+          }
+        }
+      });
+
+      await revokeAllUserSessions(targetUserId);
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: 'USER_ROLES_UPDATED',
+        entityType: 'user',
+        entityId: targetUserId,
+        previousValue: prevRoleList.join(','),
+        newValue: parsed.data.roles.join(','),
+        reason: parsed.data.reason,
+      });
+
+      res.json({ message: 'User roles updated and active sessions refreshed.' });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.post(
+  '/admin/users/:id/overrides',
+  authenticateMiddleware,
+  requirePermission('user.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = permissionOverrideSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+      return;
+    }
+
+    try {
+      const targetUserId = parsePositiveIntId(req.params.id, 'user ID');
+      if (targetUserId === req.user!.id) {
+        res.status(403).json({ error: 'Self-permission override is forbidden.' });
+        return;
+      }
+
+      const perm = await db.queryOne<{ id: number }>('SELECT id FROM permissions WHERE code = $1', [
+        parsed.data.permissionCode,
+      ]);
+      if (!perm) {
+        res.status(404).json({ error: 'Permission code not found.' });
+        return;
+      }
+
+      if (parsed.data.effect === 'CLEAR') {
+        await db.execute(
+          'DELETE FROM user_permission_overrides WHERE user_id = $1 AND permission_id = $2',
+          [targetUserId, Number(perm.id)]
+        );
+      } else {
+        await db.execute(
+          `INSERT INTO user_permission_overrides (user_id, permission_id, effect, reason, granted_by, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (user_id, permission_id)
+           DO UPDATE SET effect = EXCLUDED.effect, reason = EXCLUDED.reason, granted_by = EXCLUDED.granted_by, expires_at = EXCLUDED.expires_at, created_at = NOW()`,
+          [
+            targetUserId,
+            Number(perm.id),
+            parsed.data.effect,
+            parsed.data.reason,
+            req.user!.id,
+            parsed.data.expiresAt || null,
+          ]
+        );
+      }
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: `USER_PERMISSION_OVERRIDE_${parsed.data.effect}`,
+        entityType: 'user',
+        entityId: targetUserId,
+        fieldChanged: parsed.data.permissionCode,
+        newValue: parsed.data.effect,
+        reason: parsed.data.reason,
+      });
+
+      res.json({ message: 'Permission override recorded in audit trail.' });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
+    }
+  }
+);
+
+staffAdminRouter.patch(
+  '/admin/users/:id/status',
+  authenticateMiddleware,
+  requirePermission('user.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = updateUserStatusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const formatted = formatZodFieldErrors(parsed.error);
+      res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+      return;
+    }
+
+    try {
+      const targetUserId = parsePositiveIntId(req.params.id, 'user ID');
+      if (targetUserId === req.user!.id && parsed.data.status !== 'ACTIVE') {
+        res.status(403).json({ error: 'You cannot suspend or archive your own active administrator account.' });
+        return;
+      }
+
+      const existing = await db.queryOne<{ status: string }>('SELECT status FROM users WHERE id = $1', [targetUserId]);
+      if (!existing) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+
+      await db.execute('UPDATE users SET status = $1, updated_at = NOW() WHERE id = $2', [
+        parsed.data.status,
+        targetUserId,
+      ]);
+
+      if (parsed.data.status !== 'ACTIVE') {
+        await revokeAllUserSessions(targetUserId);
+        await db.execute(
+          `UPDATE staff_profiles SET employment_status = CASE WHEN $1 = 'ARCHIVED' THEN 'ARCHIVED' ELSE 'ON_LEAVE' END WHERE user_id = $2`,
+          [parsed.data.status, targetUserId]
+        );
+      } else {
+        await db.execute(`UPDATE staff_profiles SET employment_status = 'ACTIVE' WHERE user_id = $1`, [targetUserId]);
+      }
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        action: 'USER_ACCOUNT_STATUS_CHANGED',
+        entityType: 'user',
+        entityId: targetUserId,
+        previousValue: existing.status,
+        newValue: parsed.data.status,
+        reason: parsed.data.reason,
+      });
+
+      res.json({ message: `User status updated to ${parsed.data.status}.` });
+    } catch (err) {
+      sendErrorResponse(res, err, req.requestId);
     }
   }
 );

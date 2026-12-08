@@ -148,13 +148,14 @@ export function PortalAuthGate({ school, initialTab = 'login', onAuthenticated, 
   };
 
   const personas = [
-    { label: 'Parent / Guardian (2 children)', email: 'folake.adeyemi@example.ng' },
-    { label: 'Enrolled Student (SS1A)', email: 'tobi.adeyemi@student.lagosheritage.edu.ng' },
-    { label: 'Teacher (Maths & Physics)', email: 'c.okafor@lagosheritage.edu.ng' },
+    { label: 'Proprietor / System Owner', email: 'proprietor@lagosheritage.edu.ng' },
+    { label: 'Principal (Academic & Operations)', email: 'principal@lagosheritage.edu.ng' },
+    { label: 'Finance / Bursar (Ledger & Remita)', email: 'bursar@lagosheritage.edu.ng' },
     { label: 'Academic Admin / VP', email: 'academics@lagosheritage.edu.ng' },
     { label: 'Admissions Officer', email: 'admissions@lagosheritage.edu.ng' },
-    { label: 'Finance / Bursar', email: 'bursar@lagosheritage.edu.ng' },
-    { label: 'Principal / Head of School', email: 'principal@lagosheritage.edu.ng' },
+    { label: 'Teacher (Maths & Physics)', email: 'c.okafor@lagosheritage.edu.ng' },
+    { label: 'Parent / Guardian (2 children)', email: 'folake.adeyemi@example.ng' },
+    { label: 'Enrolled Student (SS1A)', email: 'tobi.adeyemi@student.lagosheritage.edu.ng' },
     { label: 'Prospective Applicant', email: 'chinedu.parent@example.ng' },
   ];
 

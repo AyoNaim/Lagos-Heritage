@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { BookOpen, Calendar, CheckSquare, ClipboardList, MessageSquare } from 'lucide-react';
+import { BookOpen, Calendar, CheckSquare, ClipboardList, Download, Lock, MessageSquare } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiFetch } from '../../lib/api.ts';
+import { apiFetch, downloadSignedResource } from '../../lib/api.ts';
 
 interface TeacherWorkspaceData {
   activePeriod: { id: number; name: string; session_name: string } | null;
@@ -14,12 +14,14 @@ interface TeacherWorkspaceData {
     subject_name: string;
     subject_code: string;
   }>;
+  formClassArms?: Array<{ id: number; arm_name: string; class_name: string }>;
   components: Array<{ id: number; code: string; name: string; max_score: number }>;
   students: Array<{ id: number; admission_number: string; first_name: string; last_name: string; class_arm_id: number; class_name: string; arm_name: string }>;
   scores: Array<{
     student_id: number;
     class_arm_id: number;
     result_status: string;
+    subject_status?: string;
     subject_id: number;
     total_score: number;
     grade: string;
@@ -47,7 +49,7 @@ interface TeacherWorkspaceData {
   }>;
 }
 
-export function TeacherWorkspace() {
+export function TeacherWorkspace({ teacherUserId }: { teacherUserId: number }) {
   const [data, setData] = useState<TeacherWorkspaceData | null>(null);
   const [selectedAssignmentIdx, setSelectedAssignmentIdx] = useState(0);
   const [subTab, setSubTab] = useState<'scores' | 'attendance' | 'homework' | 'timetable' | 'messages'>('scores');
@@ -86,6 +88,13 @@ export function TeacherWorkspace() {
       ? data.scores.find((sc) => sc.student_id === studentId && sc.subject_id === activeAssignment.subject_id)
       : undefined;
 
+  const isRecordLocked = (rec: ReturnType<typeof getScoreRecord>) =>
+    Boolean(
+      rec &&
+        (['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'PUBLISHED', 'LOCKED'].includes(rec.result_status) ||
+          (rec.subject_status && rec.subject_status !== 'DRAFT'))
+    );
+
   const handleSaveScore = async (studentId: number, submitForReview: boolean) => {
     if (!activeAssignment) return;
     const key = `${studentId}:${activeAssignment.subject_id}`;
@@ -117,6 +126,52 @@ export function TeacherWorkspace() {
         loading: submitForReview ? 'Submitting subject result for approval...' : 'Saving draft assessment scores...',
         success: (res) => `Saved (${res.status}): Total ${res.total} (${res.grade}).`,
         error: (err) => (err instanceof Error ? err.message : 'Score validation failed.'),
+      }
+    );
+  };
+
+  const handleBulkSaveScores = async (submitForReview: boolean) => {
+    if (!activeAssignment || !data.activePeriod) return;
+    const editableStudents = classStudents.filter((st) => !isRecordLocked(getScoreRecord(st.id)));
+    if (editableStudents.length === 0) {
+      toast.info('All students in this subject sheet are already submitted or locked.');
+      return;
+    }
+    const entries = editableStudents.map((st) => {
+      const key = `${st.id}:${activeAssignment.subject_id}`;
+      const existing = getScoreRecord(st.id);
+      const localInputs = scoreInputs[key] || {};
+      const scoresObj: Record<string, number> = {};
+      for (const comp of data.components) {
+        const existingVal = existing?.components.find((c) => c.component_id === comp.id)?.score ?? 0;
+        const val = localInputs[comp.id] !== undefined ? Number(localInputs[comp.id]) : existingVal;
+        scoresObj[String(comp.id)] = Number.isNaN(val) ? 0 : val;
+      }
+      return {
+        studentId: st.id,
+        scores: scoresObj,
+        subjectRemark: remarkInputs[key] ?? existing?.subject_remark ?? '',
+      };
+    });
+
+    await toast.promise(
+      apiFetch<{ message: string }>('/api/teacher/scores/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          classArmId: activeAssignment.class_arm_id,
+          subjectId: activeAssignment.subject_id,
+          periodId: data.activePeriod.id,
+          submitForReview,
+          entries,
+        }),
+      }).then(async (res) => {
+        await load();
+        return res;
+      }),
+      {
+        loading: submitForReview ? 'Submitting entire class sheet...' : 'Saving all draft scores...',
+        success: (res) => res.message,
+        error: (err) => (err instanceof Error ? err.message : 'Bulk score save failed.'),
       }
     );
   };
@@ -207,9 +262,14 @@ export function TeacherWorkspace() {
   return (
     <div className="space-y-6">
       <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="min-w-0">
+        <div className="min-w-0 space-y-1">
           <p className="text-xs text-slate-500">
             Assigned Teaching Context · {data.activePeriod?.session_name} ({data.activePeriod?.name})
+            {data.formClassArms && data.formClassArms.length > 0 && (
+              <span className="ml-2 font-medium text-emerald-900">
+                · Form Class: {data.formClassArms.map((fa) => `${fa.class_name} ${fa.arm_name}`).join(', ')}
+              </span>
+            )}
           </p>
           <select
             value={selectedAssignmentIdx}
@@ -252,12 +312,32 @@ export function TeacherWorkspace() {
 
       {subTab === 'scores' && activeAssignment && (
         <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-semibold text-slate-900">
-              Continuous Assessment &amp; Exam Entry — {activeAssignment.class_name} {activeAssignment.arm_name} (
-              {activeAssignment.subject_name})
-            </h3>
-            <span className="text-xs text-slate-500">Published results are locked from direct edits</span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-slate-900">
+                Continuous Assessment &amp; Exam Entry — {activeAssignment.class_name} {activeAssignment.arm_name} (
+                {activeAssignment.subject_name})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Submitted, approved, and published results are locked from direct edits.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => handleBulkSaveScores(false)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-800 hover:bg-slate-50"
+              >
+                Save All Drafts
+              </button>
+              <button
+                type="button"
+                onClick={() => handleBulkSaveScores(true)}
+                className="px-3 py-1.5 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-emerald-900"
+              >
+                Submit All Class Scores
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
@@ -279,12 +359,19 @@ export function TeacherWorkspace() {
                 {classStudents.map((st) => {
                   const key = `${st.id}:${activeAssignment.subject_id}`;
                   const rec = getScoreRecord(st.id);
-                  const isLocked = rec && ['PUBLISHED', 'LOCKED'].includes(rec.result_status);
+                  const isLocked = isRecordLocked(rec);
                   return (
                     <tr key={st.id}>
                       <td className="py-3 pr-3">
-                        <div className="font-medium text-slate-900">
-                          {st.first_name} {st.last_name}
+                        <div className="font-medium text-slate-900 flex items-center gap-1.5">
+                          <span>
+                            {st.first_name} {st.last_name}
+                          </span>
+                          {isLocked && (
+                            <span title="Locked from direct edits" className="inline-flex">
+                              <Lock className="w-3 h-3 text-amber-700 shrink-0" />
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-xs text-slate-500">{st.admission_number}</div>
                       </td>
@@ -505,25 +592,83 @@ export function TeacherWorkspace() {
       )}
 
       {subTab === 'timetable' && (
-        <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-3">
-          <h3 className="font-semibold text-slate-900">My Teaching Schedule</h3>
-          <div className="divide-y divide-slate-100 text-sm">
-            {data.timetable.map((t, i) => (
-              <div key={i} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-medium text-slate-900">
-                    {t.day_of_week} Period {t.period_number}
-                  </span>
-                  <span className="text-slate-600 ml-2">
-                    {t.class_name} {t.arm_name} — {t.subject_name}
-                  </span>
-                </div>
-                <span className="font-mono text-xs text-slate-600 tabular-nums">
-                  {t.start_time}–{t.end_time} · {t.venue}
-                </span>
-              </div>
-            ))}
+        <div className="bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-slate-900">My Weekly Teaching Timetable</h3>
+              <p className="text-xs text-slate-500">
+                Monday–Friday teaching schedule for {data.activePeriod?.session_name} ({data.activePeriod?.name})
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                toast.promise(
+                  downloadSignedResource('TEACHER_TIMETABLE', teacherUserId, `teaching-timetable-${teacherUserId}.pdf`),
+                  {
+                    loading: 'Generating signed teaching timetable PDF...',
+                    success: 'Teaching timetable PDF downloaded.',
+                    error: (e) => (e instanceof Error ? e.message : 'Download failed.'),
+                  }
+                )
+              }
+              className="px-4 py-2 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" /> Download Timetable PDF
+            </button>
           </div>
+
+          {data.timetable.length === 0 ? (
+            <p className="text-sm text-slate-500 py-4">No teaching timetable slots assigned yet for this term.</p>
+          ) : (
+            <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
+              <table className="w-full min-w-[700px] text-xs text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-300 bg-stone-50 text-slate-600">
+                    <th className="py-2.5 px-3 font-semibold w-24">Period</th>
+                    {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => (
+                      <th key={day} className="py-2.5 px-3 font-semibold">
+                        {day}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {Array.from(new Set(data.timetable.map((t) => t.period_number)))
+                    .sort((a, b) => a - b)
+                    .map((periodNum) => (
+                      <tr key={periodNum} className="align-top">
+                        <td className="py-3 px-3 font-mono font-semibold text-slate-800 bg-stone-50/60">
+                          P{periodNum}
+                        </td>
+                        {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
+                          const slot = data.timetable.find(
+                            (t) => t.day_of_week === day && t.period_number === periodNum
+                          );
+                          return (
+                            <td key={day} className="py-2.5 px-3 border-l border-slate-100">
+                              {slot ? (
+                                <div className="space-y-0.5">
+                                  <p className="font-semibold text-slate-900">{slot.subject_name}</p>
+                                  <p className="text-emerald-900 font-medium">
+                                    {slot.class_name} {slot.arm_name}
+                                  </p>
+                                  <p className="font-mono text-[11px] text-slate-500">
+                                    {slot.start_time}–{slot.end_time} · {slot.venue}
+                                  </p>
+                                </div>
+                              ) : (
+                                <span className="text-slate-300">—</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

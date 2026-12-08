@@ -375,6 +375,25 @@ portalRouter.post('/assignments/:id/submit', authenticateMiddleware, async (req:
       return;
     }
 
+    const assignment = await db.queryOne<{ id: number; class_arm_id: number; academic_period_id: number }>(
+      'SELECT id, class_arm_id, academic_period_id FROM assignments WHERE id = $1',
+      [assignmentId]
+    );
+    if (!assignment) {
+      res.status(404).json({ error: 'Assignment not found.' });
+      return;
+    }
+
+    const enrolled = await db.queryOne<{ id: number }>(
+      `SELECT id FROM student_enrollments
+       WHERE student_id = $1 AND class_arm_id = $2 AND academic_period_id = $3 AND status = 'ENROLLED'`,
+      [Number(student.id), Number(assignment.class_arm_id), Number(assignment.academic_period_id)]
+    );
+    if (!enrolled) {
+      res.status(403).json({ error: 'You are not enrolled in the class arm for this assignment.' });
+      return;
+    }
+
     await db.execute(
       `INSERT INTO assignment_submissions (assignment_id, student_id, submission_text, status, submitted_at)
        VALUES ($1, $2, $3, 'SUBMITTED', NOW())
@@ -403,6 +422,11 @@ portalRouter.post('/profile-corrections', authenticateMiddleware, async (req: Au
     return;
   }
   const { studentId, fieldName, proposedValue, reason } = parsed.data;
+
+  if (fieldName === 'Gender' && proposedValue !== 'Male' && proposedValue !== 'Female') {
+    res.status(400).json({ error: 'Gender must be Male or Female.' });
+    return;
+  }
 
   try {
     const [own, guardianLink, student] = await Promise.all([
@@ -469,14 +493,35 @@ portalRouter.post('/messages', authenticateMiddleware, async (req: Authenticated
   try {
     let resolvedThreadId = threadId;
     if (!resolvedThreadId) {
-      const guardianLink = await db.queryOne(
-        `SELECT sg.id FROM student_guardians sg
-         JOIN guardians g ON g.id = sg.guardian_id
-         WHERE sg.student_id = $1 AND g.user_id = $2 AND sg.verified_by_school = TRUE`,
-        [studentId, req.user!.id]
-      );
+      const [guardianLink, validStaff] = await Promise.all([
+        db.queryOne(
+          `SELECT sg.id FROM student_guardians sg
+           JOIN guardians g ON g.id = sg.guardian_id
+           WHERE sg.student_id = $1 AND g.user_id = $2 AND sg.verified_by_school = TRUE`,
+          [studentId, req.user!.id]
+        ),
+        db.queryOne(
+          `SELECT u.id
+           FROM users u
+           JOIN user_roles ur ON ur.user_id = u.id
+           JOIN roles r ON r.id = ur.role_id
+           LEFT JOIN student_enrollments se ON se.student_id = $2 AND se.status = 'ENROLLED'
+           LEFT JOIN teacher_assignments ta ON ta.teacher_user_id = u.id AND ta.class_arm_id = se.class_arm_id
+           LEFT JOIN class_arms ca ON ca.form_teacher_id = u.id AND ca.id = se.class_arm_id
+           WHERE u.id = $1
+             AND u.status = 'ACTIVE'
+             AND r.code IN ('TEACHER', 'ACADEMIC_ADMIN', 'SCHOOL_ADMIN', 'SUPER_ADMIN')
+             AND (ta.id IS NOT NULL OR ca.id IS NOT NULL OR r.code IN ('ACADEMIC_ADMIN', 'SCHOOL_ADMIN'))
+           LIMIT 1`,
+          [staffUserId, studentId]
+        ),
+      ]);
       if (!guardianLink || !staffUserId || subject.length < 3) {
         res.status(403).json({ error: 'Only verified guardians may open a moderated thread with an assigned teacher.' });
+        return;
+      }
+      if (!validStaff) {
+        res.status(400).json({ error: 'Selected recipient is not an authorized teaching or academic staff member for this student.' });
         return;
       }
       const inserted = await db.queryOne<{ id: number }>(

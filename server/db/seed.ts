@@ -64,6 +64,9 @@ export async function seedInitialData(): Promise<void> {
       ['content.publish', 'Publish news, events, gallery, and school profile CMS content'],
       ['audit.read', 'Read immutable audit logs and export compliance reports'],
       ['settings.manage', 'Configure school policies, academic terms, and grading scales'],
+      ['user.manage', 'Create staff accounts, assign/revoke roles, and manage permission overrides'],
+      ['finance.summary.read', 'View institutional aggregate fee collection metrics'],
+      ['result.moderate_all', 'Access and moderate scores across all subjects and class arms'],
     ];
     for (const [code, description] of permissions) {
       await tx.execute(
@@ -95,13 +98,13 @@ export async function seedInitialData(): Promise<void> {
     await assignPerms('SCHOOL_ADMIN', [
       'student.read', 'student.create', 'student.update', 'student.archive',
       'admission.review', 'admission.approve', 'admission.enrol',
-      'payment.read', 'result.approve', 'result.publish', 'result.correct',
+      'result.approve', 'result.publish', 'result.correct',
       'attendance.manage', 'timetable.manage', 'content.publish', 'audit.read', 'settings.manage',
     ]);
     await assignPerms('ADMISSIONS_OFFICER', ['admission.review', 'admission.approve', 'admission.enrol', 'student.read']);
-    await assignPerms('FINANCE_OFFICER', ['payment.read', 'payment.reconcile', 'student.read', 'audit.read']);
+    await assignPerms('FINANCE_OFFICER', ['payment.read', 'payment.reconcile', 'finance.summary.read', 'student.read', 'audit.read']);
     await assignPerms('ACADEMIC_ADMIN', [
-      'student.read', 'result.enter', 'result.approve', 'result.publish', 'result.correct',
+      'student.read', 'result.enter', 'result.approve', 'result.publish', 'result.correct', 'result.moderate_all',
       'attendance.manage', 'timetable.manage', 'settings.manage',
     ]);
     await assignPerms('TEACHER', ['student.read', 'result.enter', 'attendance.manage']);
@@ -246,12 +249,28 @@ export async function seedInitialData(): Promise<void> {
       return uid;
     };
 
+    await createStaff({
+      email: 'proprietor@lagosheritage.edu.ng',
+      username: 'proprietor',
+      fullName: 'Chief (Mrs.) Folashade Adewusi',
+      phone: '+234 803 100 2000',
+      roles: ['SUPER_ADMIN'],
+      staffCode: 'LHC-STF-000',
+      department: 'Governing Council',
+      designation: 'Proprietor & System Owner',
+      category: 'LEADERSHIP',
+      qualification: 'M.B.A., F.IoD',
+      bio: 'Provides institutional governance, compliance oversight, and executive authorisation across Lagos Heritage College.',
+      isPublicLeadership: false,
+      leadershipRank: 0,
+    });
+
     const adminUid = await createStaff({
       email: 'principal@lagosheritage.edu.ng',
       username: 'admin',
       fullName: 'Dr. Adebayo Ogunleye',
       phone: '+234 803 100 2001',
-      roles: ['SUPER_ADMIN', 'SCHOOL_ADMIN'],
+      roles: ['SCHOOL_ADMIN'],
       staffCode: 'LHC-STF-001',
       department: 'Executive Leadership',
       designation: 'Principal & Head of School',
@@ -848,20 +867,20 @@ export async function seedInitialData(): Promise<void> {
 
     const obTobiTuition = (
       await tx.queryOne<{ id: number }>(
-        `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_period_id, description, amount_due, discount_amount, amount_paid, due_date, status)
-         VALUES ($1, $2, $3, '2026/2027 First Term Tuition (SS 1A)', 185000, 0, 185000, '2026-10-15', 'PAID') RETURNING id`,
-        [st1, catTuition, pCurr1]
+        `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_session_id, academic_period_id, description, original_amount, amount_due, discount_amount, amount_paid, due_date, status)
+         VALUES ($1, $2, $3, $4, '2026/2027 First Term Tuition (SS 1A)', 185000, 185000, 0, 185000, '2026-10-15', 'PAID') RETURNING id`,
+        [st1, catTuition, s2, pCurr1]
       )
     )!.id;
     await tx.execute(
-      `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_period_id, description, amount_due, discount_amount, amount_paid, due_date, status)
-       VALUES ($1, $2, $3, '2026/2027 First Term ICT & Lab Levy (SS 1A)', 45000, 0, 0, '2026-11-30', 'UNPAID')`,
-      [st1, catDev, pCurr1]
+      `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_session_id, academic_period_id, description, original_amount, amount_due, discount_amount, amount_paid, due_date, status)
+       VALUES ($1, $2, $3, $4, '2026/2027 First Term ICT & Lab Levy (SS 1A)', 45000, 45000, 0, 0, '2026-11-30', 'UNPAID')`,
+      [st1, catDev, s2, pCurr1]
     );
     await tx.execute(
-      `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_period_id, description, amount_due, discount_amount, amount_paid, due_date, status)
-       VALUES ($1, $2, $3, '2026/2027 First Term Tuition (JSS 2A)', 165000, 0, 90000, '2026-10-15', 'PARTIALLY_PAID')`,
-      [st2, catTuition, pCurr1]
+      `INSERT INTO student_fee_obligations (student_id, fee_category_id, academic_session_id, academic_period_id, description, original_amount, amount_due, discount_amount, amount_paid, due_date, status)
+       VALUES ($1, $2, $3, $4, '2026/2027 First Term Tuition (JSS 2A)', 165000, 165000, 0, 90000, '2026-10-15', 'PARTIALLY_PAID')`,
+      [st2, catTuition, s2, pCurr1]
     );
 
     const seedTx = (

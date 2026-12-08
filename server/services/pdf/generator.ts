@@ -1,9 +1,16 @@
 import PDFDocument from 'pdfkit';
 import { db } from '../../db/supabase.ts';
 
-function collectPdfBuffer(buildFn: (doc: PDFKit.PDFDocument) => void): Promise<Buffer> {
+function collectPdfBuffer(
+  buildFn: (doc: PDFKit.PDFDocument) => void,
+  options?: { layout?: 'portrait' | 'landscape'; margin?: number }
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 48 });
+    const doc = new PDFDocument({
+      size: 'A4',
+      layout: options?.layout ?? 'portrait',
+      margin: options?.margin ?? 48,
+    });
     const chunks: Buffer[] = [];
     doc.on('data', (chunk) => chunks.push(chunk));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -434,4 +441,187 @@ export async function generateProspectusPdf(slug: string): Promise<Buffer> {
       }
     }
   });
+}
+
+export async function generateTimetablePdf(params: {
+  mode: 'TEACHER' | 'CLASS_ARM';
+  targetId: number;
+  periodId?: number;
+}): Promise<Buffer> {
+  const school = await db.queryOne<SchoolHeaderInfo>('SELECT * FROM school_settings WHERE id = 1');
+  if (!school) throw new Error('School profile settings missing.');
+
+  const period = params.periodId
+    ? await db.queryOne<{ id: number; name: string; session_name: string }>(
+        `SELECT ap.id, ap.name, s.name as session_name
+         FROM academic_periods ap JOIN academic_sessions s ON s.id = ap.session_id
+         WHERE ap.id = $1`,
+        [params.periodId]
+      )
+    : await db.queryOne<{ id: number; name: string; session_name: string }>(
+        `SELECT ap.id, ap.name, s.name as session_name
+         FROM academic_periods ap JOIN academic_sessions s ON s.id = ap.session_id
+         WHERE ap.is_active = TRUE LIMIT 1`
+      );
+  if (!period) throw new Error('Active academic period not found.');
+
+  let subtitle = '';
+  let contextLine = '';
+  let slots: Array<Record<string, unknown>> = [];
+
+  if (params.mode === 'TEACHER') {
+    const teacher = await db.queryOne<{ full_name: string; staff_code: string | null; department: string | null }>(
+      `SELECT u.full_name, sp.staff_code, sp.department
+       FROM users u
+       LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+       WHERE u.id = $1`,
+      [params.targetId]
+    );
+    if (!teacher) throw new Error('Teacher profile not found.');
+
+    subtitle = `TEACHER WEEKLY TIMETABLE — ${String(period.session_name)} (${String(period.name)})`;
+    contextLine = `Teacher: ${teacher.full_name}  |  Staff Code: ${teacher.staff_code || 'N/A'}  |  Department: ${teacher.department || 'Teaching'}`;
+    slots = await db.query<Record<string, unknown>>(
+      `SELECT t.*, sub.name as subject_name, sub.code as subject_code,
+              c.name as class_name, ca.arm_name, u.full_name as teacher_name
+       FROM timetables t
+       JOIN subjects sub ON sub.id = t.subject_id
+       JOIN class_arms ca ON ca.id = t.class_arm_id
+       JOIN classes c ON c.id = ca.class_id
+       JOIN users u ON u.id = t.teacher_user_id
+       WHERE t.teacher_user_id = $1 AND t.academic_period_id = $2
+       ORDER BY t.period_number ASC, t.day_of_week ASC`,
+      [params.targetId, Number(period.id)]
+    );
+  } else {
+    const arm = await db.queryOne<{ class_name: string; arm_name: string; form_teacher: string | null }>(
+      `SELECT c.name as class_name, ca.arm_name, u.full_name as form_teacher
+       FROM class_arms ca
+       JOIN classes c ON c.id = ca.class_id
+       LEFT JOIN users u ON u.id = ca.class_teacher_user_id
+       WHERE ca.id = $1`,
+      [params.targetId]
+    );
+    if (!arm) throw new Error('Class arm not found.');
+
+    subtitle = `CLASS TIMETABLE — ${arm.class_name} ${arm.arm_name} (${String(period.session_name)}, ${String(period.name)})`;
+    contextLine = `Class Arm: ${arm.class_name} ${arm.arm_name}  |  Form Teacher: ${arm.form_teacher || 'Unassigned'}`;
+    slots = await db.query<Record<string, unknown>>(
+      `SELECT t.*, sub.name as subject_name, sub.code as subject_code,
+              c.name as class_name, ca.arm_name, u.full_name as teacher_name
+       FROM timetables t
+       JOIN subjects sub ON sub.id = t.subject_id
+       JOIN class_arms ca ON ca.id = t.class_arm_id
+       JOIN classes c ON c.id = ca.class_id
+       JOIN users u ON u.id = t.teacher_user_id
+       WHERE t.class_arm_id = $1 AND t.academic_period_id = $2
+       ORDER BY t.period_number ASC, t.day_of_week ASC`,
+      [params.targetId, Number(period.id)]
+    );
+  }
+
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'] as const;
+  const periodNumbers = Array.from(
+    new Set([1, 2, 3, 4, 5, 6, 7, ...slots.map((s) => Number(s.period_number))])
+  ).sort((a, b) => a - b);
+
+  const slotMap = new Map<string, Record<string, unknown>>();
+  for (const s of slots) {
+    slotMap.set(`${Number(s.period_number)}:${String(s.day_of_week)}`, s);
+  }
+
+  return collectPdfBuffer(
+    (doc) => {
+      const margin = 40;
+      const contentWidth = doc.page.width - margin * 2;
+      doc.rect(margin, 36, contentWidth, 58).fill('#14532D');
+      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(15).text(school.school_name.toUpperCase(), margin + 14, 46);
+      doc.font('Helvetica').fontSize(8.5).fillColor('#E7E5E4').text(`${school.address}, ${school.city}  |  ${school.phone}`, margin + 14, 65);
+      doc.text(subtitle, margin + 14, 78);
+
+      doc.fillColor('#1C1917').font('Helvetica-Bold').fontSize(9.5).text(contextLine, margin, 106);
+
+      const periodColW = 76;
+      const dayColW = (contentWidth - periodColW) / days.length;
+      let y = 124;
+
+      // Table Header
+      doc.rect(margin, y, contentWidth, 24).fill('#1C1917');
+      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
+      doc.text('PERIOD', margin + 6, y + 8, { width: periodColW - 10 });
+      days.forEach((day, idx) => {
+        doc.text(day.toUpperCase(), margin + periodColW + idx * dayColW + 6, y + 8, {
+          width: dayColW - 12,
+          align: 'left',
+        });
+      });
+      y += 24;
+
+      const rowHeight = 46;
+      for (const pNum of periodNumbers) {
+        if (y + rowHeight > doc.page.height - 50) {
+          doc.addPage({ size: 'A4', layout: 'landscape', margin });
+          y = 40;
+        }
+
+        const sampleForTime = days.map((d) => slotMap.get(`${pNum}:${d}`)).find(Boolean);
+        const timeStr = sampleForTime ? `${String(sampleForTime.start_time)}–${String(sampleForTime.end_time)}` : '';
+
+        doc.rect(margin, y, contentWidth, rowHeight).strokeColor('#D6D3D1').stroke();
+        doc.rect(margin, y, periodColW, rowHeight).fill('#F5F2EB').strokeColor('#D6D3D1').stroke();
+        doc.fillColor('#1C1917').font('Helvetica-Bold').fontSize(8.5).text(`Period ${pNum}`, margin + 6, y + 10, {
+          width: periodColW - 10,
+        });
+        if (timeStr) {
+          doc.font('Helvetica').fontSize(7.5).fillColor('#57534E').text(timeStr, margin + 6, y + 24, {
+            width: periodColW - 10,
+          });
+        }
+
+        days.forEach((day, idx) => {
+          const cellX = margin + periodColW + idx * dayColW;
+          doc.moveTo(cellX, y).lineTo(cellX, y + rowHeight).strokeColor('#D6D3D1').stroke();
+          const slot = slotMap.get(`${pNum}:${day}`);
+          if (slot) {
+            const primary = String(slot.subject_name);
+            const secondary =
+              params.mode === 'TEACHER'
+                ? `${String(slot.class_name)} ${String(slot.arm_name)}`
+                : String(slot.teacher_name);
+            const meta = `${String(slot.start_time)}–${String(slot.end_time)} · ${String(slot.venue)}`;
+
+            doc.font('Helvetica-Bold').fontSize(8).fillColor('#14532D').text(primary, cellX + 6, y + 6, {
+              width: dayColW - 12,
+              ellipsis: true,
+              lineBreak: false,
+            });
+            doc.font('Helvetica-Bold').fontSize(7.5).fillColor('#1C1917').text(secondary, cellX + 6, y + 18, {
+              width: dayColW - 12,
+              ellipsis: true,
+              lineBreak: false,
+            });
+            doc.font('Helvetica').fontSize(7).fillColor('#57534E').text(meta, cellX + 6, y + 30, {
+              width: dayColW - 12,
+              ellipsis: true,
+              lineBreak: false,
+            });
+          } else {
+            doc.font('Helvetica').fontSize(7.5).fillColor('#A8A29E').text('Free Period', cellX + 6, y + 18, {
+              width: dayColW - 12,
+            });
+          }
+        });
+
+        y += rowHeight;
+      }
+
+      doc.font('Helvetica').fontSize(8).fillColor('#57534E').text(
+        `Total Scheduled Lessons: ${slots.length}   |   Generated from verified institutional timetable (${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC)`,
+        margin,
+        Math.min(y + 12, doc.page.height - 32),
+        { width: contentWidth }
+      );
+    },
+    { layout: 'landscape', margin: 40 }
+  );
 }

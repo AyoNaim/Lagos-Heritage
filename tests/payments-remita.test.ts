@@ -1,0 +1,173 @@
+import crypto from 'node:crypto';
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { resolveRemitaServerConfig } from '../server/providers/remita/remita-config.ts';
+import { normalizeRemitaStatusResponse } from '../server/providers/remita/remita-status.ts';
+import { validateGenerateRrrPayload, verifyWebhookSignature } from '../server/providers/remita/remita-validation.ts';
+import { RemitaAdapter } from '../server/providers/remita/remita-adapter.ts';
+
+const ENV_SNAPSHOT = { ...process.env };
+
+afterEach(() => {
+  process.env = { ...ENV_SNAPSHOT };
+});
+
+describe('Remita Gateway Config & Production Safety', () => {
+  it('blocks demo simulation when NODE_ENV=production or REMITA_ENVIRONMENT=LIVE', () => {
+    process.env.NODE_ENV = 'production';
+    process.env.REMITA_ENVIRONMENT = 'DEMO';
+    process.env.REMITA_INTEGRATION_PROFILE = 'DEMO_SANDBOX';
+    process.env.REMITA_DEMO_SIMULATION = 'true';
+
+    const prodCfg = resolveRemitaServerConfig();
+    assert.equal(prodCfg.demoSimulationEnabled, false);
+    assert.equal(prodCfg.profile, 'BILLING_GATEWAY');
+
+    process.env.NODE_ENV = 'development';
+    process.env.REMITA_ENVIRONMENT = 'LIVE';
+    process.env.REMITA_INTEGRATION_PROFILE = 'DEMO_SANDBOX';
+    process.env.REMITA_DEMO_SIMULATION = 'true';
+
+    const liveCfg = resolveRemitaServerConfig();
+    assert.equal(liveCfg.environment, 'LIVE');
+    assert.equal(liveCfg.demoSimulationEnabled, false);
+    assert.equal(liveCfg.profile, 'BILLING_GATEWAY');
+  });
+
+  it('forbids simulated payment confirmation when demoSimulationEnabled is false', async () => {
+    const adapter = new RemitaAdapter({
+      environment: 'LIVE',
+      profile: 'BILLING_GATEWAY',
+      isProductionNode: true,
+      billingBaseUrl: 'https://login.remita.net/remita/exapp/api/v1/send/api',
+      connectBaseUrl: 'https://login.remita.net/remita/services/connect-gateway/api/v1',
+      eChannelBaseUrl: 'https://login.remita.net/remita',
+      inlineScriptUrl: 'https://login.remita.net/payment/v1/remita-pay-inline.bundle.js',
+      publicKey: 'pk_live_123',
+      secretKey: 'sk_live_123',
+      billerId: 'biller_1',
+      billId: 'bill_1',
+      serviceTypeId: 'bill_1',
+      merchantId: '',
+      apiKey: '',
+      webhookSecret: 'whsec_live',
+      demoSimulationEnabled: false,
+      timeoutMs: 1000,
+    });
+
+    await assert.rejects(
+      () =>
+        adapter.verifyPaymentStatus({
+          internalTransactionReference: 'TXN-2026-0001',
+          rrr: '340012345678',
+          expectedAmountKobo: 150000,
+          simulateOutcome: 'SUCCESS',
+        }),
+      /SIMULATION_FORBIDDEN/
+    );
+  });
+
+  it('auto-detects INLINE_CONNECT when only REMITA_PUBLIC_KEY and REMITA_SECRET_KEY are configured', () => {
+    delete process.env.REMITA_INTEGRATION_PROFILE;
+    delete process.env.REMITA_BILL_ID;
+    delete process.env.REMITA_SERVICE_TYPE_ID;
+    delete process.env.REMITA_MERCHANT_ID;
+    delete process.env.REMITA_API_KEY;
+    process.env.NODE_ENV = 'development';
+    process.env.REMITA_ENVIRONMENT = 'DEMO';
+    process.env.REMITA_PUBLIC_KEY = 'QzAwMDAyNzEyNTl8MTEwNjE4NjF8OTlkMmJkNDk3';
+    process.env.REMITA_SECRET_KEY = 'sk_test_only_two_keys';
+
+    const cfg = resolveRemitaServerConfig();
+    assert.equal(cfg.profile, 'INLINE_CONNECT');
+  });
+});
+
+describe('Remita Status Normalization & Kobo Precision', () => {
+  it('maps Remita status 00 and 01 to VERIFIED with exact kobo integer conversion', () => {
+    const approved = normalizeRemitaStatusResponse(
+      {
+        responseCode: '00',
+        responseMsg: 'Approved',
+        responseData: {
+          RRR: '340099887766',
+          orderId: 'LHC-TXN-1001',
+          amount: 185000.45,
+          paymentChannel: 'CARD',
+          paymentDate: '2026-12-01T10:15:00Z',
+        },
+      },
+      { rrr: '340099887766', internalRef: 'LHC-TXN-1001' }
+    );
+    assert.equal(approved.status, 'VERIFIED');
+    assert.equal(approved.amountVerifiedKobo, 18500045);
+    assert.equal(approved.gatewayStatusCode, '00');
+  });
+
+  it('prefers nested paymentState over outer API responseCode 00 to prevent false-positive settlement', () => {
+    const stillPending = normalizeRemitaStatusResponse(
+      {
+        responseCode: '00',
+        responseMsg: 'Query OK',
+        responseData: [
+          {
+            transactionId: 'LHC-INLINE-001',
+            paymentState: 'PENDING',
+            amount: 5000,
+          },
+        ],
+      },
+      { internalRef: 'LHC-INLINE-001' }
+    );
+    assert.equal(stillPending.status, 'PENDING');
+  });
+
+  it('maps Remita pending (021) and failed (025) and empty responses without false positives', () => {
+    const pending = normalizeRemitaStatusResponse(
+      { status: '021', message: 'Transaction Pending', RRR: '340011223344' },
+      { rrr: '340011223344' }
+    );
+    assert.equal(pending.status, 'PENDING');
+
+    const failed = normalizeRemitaStatusResponse(
+      { status: '025', message: 'Transaction Declined' },
+      { rrr: '340011223344' }
+    );
+    assert.equal(failed.status, 'FAILED');
+
+    const unavailable = normalizeRemitaStatusResponse(null, { rrr: '340011223344' });
+    assert.equal(unavailable.status, 'VERIFICATION_UNAVAILABLE');
+  });
+});
+
+describe('Remita Payload & Webhook Signature Validation', () => {
+  it('enforces integer kobo positive amounts and valid NGN metadata', () => {
+    assert.throws(
+      () =>
+        validateGenerateRrrPayload({
+          internalTransactionReference: 'TXN-VALID-001',
+          invoiceNumber: 'INV-2026-0001',
+          amountKobo: 1500.5,
+          currency: 'NGN',
+          payerName: 'Mrs. Folake Adeyemi',
+          payerEmail: 'parent@example.com',
+          payerPhone: '+2348030001111',
+          description: 'Tuition First Term',
+        }),
+      /positive integer/
+    );
+  });
+
+  it('verifies HMAC-SHA256 webhook signatures and rejects forged payloads', () => {
+    const secret = 'remita_test_webhook_secret_key';
+    const payload = { rrr: '340012349999', orderId: 'LHC-ORD-42', amount: 25000 };
+    const validSig = crypto.createHmac('sha256', secret).update(JSON.stringify(payload)).digest('hex');
+
+    const ok = verifyWebhookSignature(payload, { 'x-remita-signature': validSig }, secret, false);
+    assert.equal(ok.authenticated, true);
+    assert.equal(ok.method, 'HMAC_SHA256');
+
+    const forged = verifyWebhookSignature(payload, { 'x-remita-signature': 'deadbeef' }, secret, false);
+    assert.equal(forged.authenticated, false);
+  });
+});

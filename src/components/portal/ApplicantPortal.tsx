@@ -52,7 +52,7 @@ export function ApplicantPortal({ user, bootstrap }: ApplicantPortalProps) {
     candidateLastName: '',
     candidateMiddleName: '',
     dateOfBirth: '2014-05-10',
-    gender: 'Female' as 'Male' | 'Female' | 'Prefer not to say',
+    gender: 'Female' as 'Male' | 'Female',
     previousSchool: '',
     previousClass: 'Primary 6',
     homeAddress: '',
@@ -262,7 +262,6 @@ export function ApplicantPortal({ user, bootstrap }: ApplicantPortalProps) {
               >
                 <option value="Female">Female</option>
                 <option value="Male">Male</option>
-                <option value="Prefer not to say">Prefer not to say</option>
               </select>
             </div>
             <div>

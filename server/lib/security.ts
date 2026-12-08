@@ -4,8 +4,24 @@ import { db } from '../db/supabase.ts';
 
 const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
-function getSigningSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_SIGNING_KEY;
+export function getSigningSecret(): string {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured) return configured;
+
+  const seedSource = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.DATABASE_URL ||
+    process.env.SUPABASE_DB_URL ||
+    ''
+  ).trim();
+
+  if (seedSource) {
+    return crypto
+      .createHmac('sha256', 'lagos-heritage-signing-v1')
+      .update(seedSource)
+      .digest('hex');
+  }
+  return EPHEMERAL_SIGNING_KEY;
 }
 
 export function hashPassword(password: string): string {
@@ -42,6 +58,10 @@ export async function createSession(userId: number, ttlHours = 24): Promise<{ to
 export async function revokeSession(rawToken: string): Promise<void> {
   const tokenHash = hashToken(rawToken);
   await db.execute('UPDATE sessions SET revoked = TRUE WHERE token_hash = $1', [tokenHash]);
+}
+
+export async function revokeAllUserSessions(userId: number): Promise<void> {
+  await db.execute('UPDATE sessions SET revoked = TRUE WHERE user_id = $1 AND revoked = FALSE', [userId]);
 }
 
 export interface AuthenticatedUser {
@@ -86,6 +106,28 @@ export async function loadUserWithPermissions(userId: number): Promise<Authentic
     [userId]
   );
 
+  const permSet = new Set(permRows.map((p) => p.code));
+
+  try {
+    const overrides = await db.query<{ code: string; effect: 'GRANT' | 'REVOKE' }>(
+      `SELECT p.code, upo.effect
+       FROM user_permission_overrides upo
+       JOIN permissions p ON p.id = upo.permission_id
+       WHERE upo.user_id = $1
+         AND (upo.expires_at IS NULL OR upo.expires_at > NOW())`,
+      [userId]
+    );
+    for (const ov of overrides) {
+      if (ov.effect === 'GRANT') {
+        permSet.add(ov.code);
+      } else if (ov.effect === 'REVOKE') {
+        permSet.delete(ov.code);
+      }
+    }
+  } catch {
+    // Gracefully skip before migration 0005 creates user_permission_overrides
+  }
+
   return {
     id: Number(userRow.id),
     email: userRow.email,
@@ -93,7 +135,7 @@ export async function loadUserWithPermissions(userId: number): Promise<Authentic
     fullName: userRow.full_name,
     phone: userRow.phone,
     roles: roleRows.map((r) => r.code),
-    permissions: permRows.map((p) => p.code),
+    permissions: Array.from(permSet),
   };
 }
 
@@ -179,9 +221,19 @@ export function requireRole(...allowedRoles: string[]) {
   };
 }
 
+export type SignedDownloadResourceType =
+  | 'REPORT_CARD'
+  | 'RECEIPT'
+  | 'INVOICE'
+  | 'ADMISSION_FORM'
+  | 'ADMISSION_DOC'
+  | 'PROSPECTUS'
+  | 'TEACHER_TIMETABLE'
+  | 'CLASS_TIMETABLE';
+
 export function createSignedDownloadToken(payload: {
   userId: number;
-  resourceType: 'REPORT_CARD' | 'RECEIPT' | 'INVOICE' | 'ADMISSION_FORM' | 'ADMISSION_DOC' | 'PROSPECTUS';
+  resourceType: SignedDownloadResourceType;
   resourceId: number | string;
 }): string {
   const exp = Date.now() + 90 * 1000;
@@ -192,7 +244,7 @@ export function createSignedDownloadToken(payload: {
 
 export function verifySignedDownloadToken(token: string): {
   userId: number;
-  resourceType: 'REPORT_CARD' | 'RECEIPT' | 'INVOICE' | 'ADMISSION_FORM' | 'ADMISSION_DOC' | 'PROSPECTUS';
+  resourceType: SignedDownloadResourceType;
   resourceId: number | string;
 } | null {
   const parts = token.split('.');

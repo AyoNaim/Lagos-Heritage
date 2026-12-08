@@ -1,8 +1,22 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
+import {
+  assignFeeChargeSchema,
+  formatZodFieldErrors,
+  invoiceAdjustmentSchema,
+  manualBankPaymentSchema,
+} from '../../shared/contracts.ts';
 import { db, getSupabaseAdmin, UPLOAD_DIR } from '../db/supabase.ts';
+import {
+  canAccessApplication,
+  canAccessStudent,
+  canDownloadTimetable,
+  hasFinancialPrivilege,
+} from '../lib/authorization.ts';
+import { sendErrorResponse } from '../lib/errors.ts';
 import {
   authenticateMiddleware,
   type AuthenticatedRequest,
@@ -10,66 +24,19 @@ import {
   verifySignedDownloadToken,
   writeAuditLog,
 } from '../lib/security.ts';
+import { remitaAdapter } from '../providers/remita/remita-adapter.ts';
+import { invoiceService } from '../services/payments/invoice-service.ts';
+import { paymentReconciliationService } from '../services/payments/payment-reconciliation.ts';
 import { centralPaymentService } from '../services/payments/payment-service.ts';
 import {
   generateAdmissionFormPdf,
   generateInvoicePdf,
   generateReceiptPdf,
   generateReportCardPdf,
+  generateTimetablePdf,
 } from '../services/pdf/generator.ts';
 
 export const paymentsRouter = Router();
-
-async function canAccessStudent(
-  userId: number,
-  roles: string[],
-  permissions: string[],
-  studentId: number,
-  requireFinancial = false
-): Promise<boolean> {
-  if (
-    roles.includes('SUPER_ADMIN') ||
-    permissions.includes('payment.read') ||
-    permissions.includes('student.read')
-  ) {
-    return true;
-  }
-  const ownStudent = await db.queryOne('SELECT id FROM students WHERE id = $1 AND user_id = $2', [
-    studentId,
-    userId,
-  ]);
-  if (ownStudent) return true;
-
-  const guardian = await db.queryOne<{ is_financial_contact: boolean }>(
-    `SELECT sg.is_financial_contact FROM student_guardians sg
-     JOIN guardians g ON g.id = sg.guardian_id
-     WHERE sg.student_id = $1 AND g.user_id = $2 AND sg.verified_by_school = TRUE`,
-    [studentId, userId]
-  );
-
-  if (!guardian) return false;
-  return requireFinancial ? Boolean(guardian.is_financial_contact) : true;
-}
-
-async function canAccessApplication(
-  userId: number,
-  roles: string[],
-  permissions: string[],
-  applicationId: number
-): Promise<boolean> {
-  if (
-    roles.includes('SUPER_ADMIN') ||
-    permissions.includes('payment.read') ||
-    permissions.includes('admission.review')
-  ) {
-    return true;
-  }
-  const appRow = await db.queryOne<{ applicant_user_id: number }>(
-    'SELECT applicant_user_id FROM admission_applications WHERE id = $1',
-    [applicationId]
-  );
-  return Boolean(appRow && Number(appRow.applicant_user_id) === userId);
-}
 
 paymentsRouter.get(
   '/config-status',
@@ -169,7 +136,7 @@ paymentsRouter.post('/invoices', authenticateMiddleware, async (req: Authenticat
       );
       if (
         !ob ||
-        !(await canAccessStudent(user.id, user.roles, user.permissions, Number(ob.student_id), true))
+        !(await canAccessStudent(user, Number(ob.student_id), { requireFinancial: true }))
       ) {
         res.status(403).json({ error: 'You are not authorised to generate an invoice for this student.' });
         return;
@@ -179,7 +146,7 @@ paymentsRouter.post('/invoices', authenticateMiddleware, async (req: Authenticat
         res.status(400).json({ error: 'Application ID is required.' });
         return;
       }
-      if (!(await canAccessApplication(user.id, user.roles, user.permissions, d.applicationId))) {
+      if (!(await canAccessApplication(user, d.applicationId, { requireFinancial: true }))) {
         res.status(403).json({ error: 'You are not authorised to generate an invoice for this application.' });
         return;
       }
@@ -228,9 +195,9 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
       }
       let allowed = false;
       if (inv.student_id !== null) {
-        allowed = await canAccessStudent(user.id, user.roles, user.permissions, Number(inv.student_id), true);
+        allowed = await canAccessStudent(user, Number(inv.student_id), { requireFinancial: true });
       } else if (inv.applicant_id !== null) {
-        allowed = await canAccessApplication(user.id, user.roles, user.permissions, Number(inv.applicant_id));
+        allowed = await canAccessApplication(user, Number(inv.applicant_id), { requireFinancial: true });
       } else if (inv.payer_user_id !== null) {
         allowed = Number(inv.payer_user_id) === user.id;
       }
@@ -249,7 +216,7 @@ paymentsRouter.post('/initiate', authenticateMiddleware, async (req: Authenticat
       );
       if (
         !ob ||
-        !(await canAccessStudent(user.id, user.roles, user.permissions, Number(ob.student_id), true))
+        !(await canAccessStudent(user, Number(ob.student_id), { requireFinancial: true }))
       ) {
         res.status(403).json({ error: 'You are not authorised to pay fees for this student.' });
         return;
@@ -368,13 +335,12 @@ paymentsRouter.post('/verify', authenticateMiddleware, async (req: Authenticated
     const isOwner =
       (initUid !== null && Number(initUid) === user.id) ||
       (payerUid !== null && Number(payerUid) === user.id) ||
-      (studentId !== null && (await canAccessStudent(user.id, user.roles, user.permissions, Number(studentId)))) ||
-      (applicantId !== null && (await canAccessApplication(user.id, user.roles, user.permissions, Number(applicantId))));
+      (studentId !== null && (await canAccessStudent(user, Number(studentId), { requireFinancial: true }))) ||
+      (applicantId !== null && (await canAccessApplication(user, Number(applicantId), { requireFinancial: true })));
 
     if (
       !isOwner &&
-      !user.permissions.includes('payment.reconcile') &&
-      !user.roles.includes('SUPER_ADMIN')
+      !hasFinancialPrivilege(user)
     ) {
       res.status(403).json({ error: 'You are not authorised to verify this transaction.' });
       return;
@@ -428,12 +394,11 @@ paymentsRouter.get('/status/:ref', authenticateMiddleware, async (req: Authentic
     }
     const user = req.user!;
     const allowed =
-      user.roles.includes('SUPER_ADMIN') ||
-      user.permissions.includes('payment.read') ||
+      hasFinancialPrivilege(user) ||
       Number(row.initiated_by_user_id) === user.id ||
       Number(row.payer_user_id) === user.id ||
-      (row.student_id !== null && (await canAccessStudent(user.id, user.roles, user.permissions, Number(row.student_id)))) ||
-      (row.applicant_id !== null && (await canAccessApplication(user.id, user.roles, user.permissions, Number(row.applicant_id))));
+      (row.student_id !== null && (await canAccessStudent(user, Number(row.student_id), { requireFinancial: true }))) ||
+      (row.applicant_id !== null && (await canAccessApplication(user, Number(row.applicant_id), { requireFinancial: true })));
 
     if (!allowed) {
       res.status(403).json({ error: 'You are not authorised to view this payment status.' });
@@ -473,7 +438,15 @@ paymentsRouter.post('/remita/webhook', async (req, res) => {
 });
 
 const signedSchema = z.object({
-  resourceType: z.enum(['REPORT_CARD', 'RECEIPT', 'INVOICE', 'ADMISSION_FORM', 'ADMISSION_DOC']),
+  resourceType: z.enum([
+    'REPORT_CARD',
+    'RECEIPT',
+    'INVOICE',
+    'ADMISSION_FORM',
+    'ADMISSION_DOC',
+    'TEACHER_TIMETABLE',
+    'CLASS_TIMETABLE',
+  ]),
   resourceId: z.number().int().positive(),
 });
 
@@ -496,7 +469,7 @@ paymentsRouter.post('/signed-downloads', authenticateMiddleware, async (req: Aut
         res.status(404).json({ error: 'Published report card not found.' });
         return;
       }
-      if (!(await canAccessStudent(user.id, user.roles, user.permissions, Number(row.student_id)))) {
+      if (!(await canAccessStudent(user, Number(row.student_id), { requireResultAccess: true }))) {
         res.status(403).json({ error: 'Unauthorised report card download attempt.' });
         return;
       }
@@ -511,11 +484,10 @@ paymentsRouter.post('/signed-downloads', authenticateMiddleware, async (req: Aut
         return;
       }
       const ok =
-        user.roles.includes('SUPER_ADMIN') ||
-        user.permissions.includes('payment.read') ||
+        hasFinancialPrivilege(user) ||
         (inv.payer_user_id !== null && Number(inv.payer_user_id) === user.id) ||
-        (inv.student_id !== null && (await canAccessStudent(user.id, user.roles, user.permissions, Number(inv.student_id)))) ||
-        (inv.applicant_id !== null && (await canAccessApplication(user.id, user.roles, user.permissions, Number(inv.applicant_id))));
+        (inv.student_id !== null && (await canAccessStudent(user, Number(inv.student_id), { requireFinancial: true }))) ||
+        (inv.applicant_id !== null && (await canAccessApplication(user, Number(inv.applicant_id), { requireFinancial: true })));
       if (!ok) {
         res.status(403).json({ error: 'Unauthorised invoice download attempt.' });
         return;
@@ -539,12 +511,11 @@ paymentsRouter.post('/signed-downloads', authenticateMiddleware, async (req: Aut
         return;
       }
       const ok =
-        user.roles.includes('SUPER_ADMIN') ||
-        user.permissions.includes('payment.read') ||
+        hasFinancialPrivilege(user) ||
         (rc.initiated_by_user_id !== null && Number(rc.initiated_by_user_id) === user.id) ||
         (rc.payer_user_id !== null && Number(rc.payer_user_id) === user.id) ||
-        (rc.student_id !== null && (await canAccessStudent(user.id, user.roles, user.permissions, Number(rc.student_id)))) ||
-        (rc.applicant_id !== null && (await canAccessApplication(user.id, user.roles, user.permissions, Number(rc.applicant_id))));
+        (rc.student_id !== null && (await canAccessStudent(user, Number(rc.student_id), { requireFinancial: true }))) ||
+        (rc.applicant_id !== null && (await canAccessApplication(user, Number(rc.applicant_id), { requireFinancial: true })));
       if (!ok) {
         res.status(403).json({ error: 'Unauthorised receipt download attempt.' });
         return;
@@ -582,6 +553,16 @@ paymentsRouter.post('/signed-downloads', authenticateMiddleware, async (req: Aut
       const isOfficer = user.roles.includes('SUPER_ADMIN') || user.permissions.includes('admission.review');
       if (!docRow || (Number(docRow.applicant_user_id) !== user.id && !isOfficer)) {
         res.status(403).json({ error: 'Unauthorised private document access.' });
+        return;
+      }
+    } else if (resourceType === 'TEACHER_TIMETABLE') {
+      if (!(await canDownloadTimetable(user, 'TEACHER', resourceId))) {
+        res.status(403).json({ error: 'You are only permitted to download your own teaching timetable.' });
+        return;
+      }
+    } else if (resourceType === 'CLASS_TIMETABLE') {
+      if (!(await canDownloadTimetable(user, 'CLASS_ARM', resourceId))) {
+        res.status(403).json({ error: 'Unauthorised class timetable download request.' });
         return;
       }
     }
@@ -639,6 +620,20 @@ paymentsRouter.get('/downloads', async (req, res) => {
       res.send(pdf);
       return;
     }
+    if (payload.resourceType === 'TEACHER_TIMETABLE') {
+      const pdf = await generateTimetablePdf({ mode: 'TEACHER', targetId: Number(payload.resourceId) });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="teacher-timetable-${payload.resourceId}.pdf"`);
+      res.send(pdf);
+      return;
+    }
+    if (payload.resourceType === 'CLASS_TIMETABLE') {
+      const pdf = await generateTimetablePdf({ mode: 'CLASS_ARM', targetId: Number(payload.resourceId) });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="class-timetable-${payload.resourceId}.pdf"`);
+      res.send(pdf);
+      return;
+    }
     if (payload.resourceType === 'ADMISSION_DOC') {
       const docRow = await db.queryOne<{
         stored_filename: string;
@@ -685,5 +680,392 @@ paymentsRouter.get('/downloads', async (req, res) => {
   } catch (err) {
     console.error('[Download Stream Error]', err);
     res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to stream document.' });
+  }
+});
+
+// =========================================================================
+// Bursar & Dedicated Finance Administration Endpoints (Strictly Isolated)
+// =========================================================================
+
+paymentsRouter.get('/admin/overview', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!hasFinancialPrivilege(req.user)) {
+    res.status(403).json({ error: 'Bursary / Finance authorization required to inspect financial ledgers.' });
+    return;
+  }
+
+  try {
+    const [
+      configStatus,
+      invoices,
+      attempts,
+      verifiedPayments,
+      adjustments,
+      receipts,
+      reconciliationRuns,
+      feeCategories,
+      sessions,
+      periods,
+      classes,
+      classArms,
+      students,
+    ] = await Promise.all([
+      centralPaymentService.getSafeGatewayConfigStatus(),
+      db.query<Record<string, unknown>>(
+        `SELECT inv.*, inv.subtotal::FLOAT8 as subtotal, inv.discount::FLOAT8 as discount,
+                inv.adjustment_amount::FLOAT8 as adjustment_amount, inv.total_amount::FLOAT8 as total_amount,
+                inv.amount_paid::FLOAT8 as amount_paid,
+                s.admission_number, s.first_name, s.last_name,
+                aa.application_ref, ap.name as period_name, ac.name as session_name,
+                pa.internal_transaction_reference as latest_internal_ref,
+                pa.remita_rrr as latest_rrr, pa.status as latest_attempt_status,
+                rc.id as receipt_id, rc.receipt_number
+         FROM invoices inv
+         LEFT JOIN students s ON s.id = inv.student_id
+         LEFT JOIN admission_applications aa ON aa.id = inv.applicant_id
+         LEFT JOIN academic_periods ap ON ap.id = inv.academic_period_id
+         LEFT JOIN academic_sessions ac ON ac.id = inv.academic_session_id
+         LEFT JOIN LATERAL (
+           SELECT * FROM payment_attempts pa2 WHERE pa2.invoice_id = inv.id ORDER BY pa2.created_at DESC LIMIT 1
+         ) pa ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT id, receipt_number FROM receipts r2 WHERE r2.invoice_id = inv.id ORDER BY r2.created_at DESC LIMIT 1
+         ) rc ON TRUE
+         ORDER BY inv.created_at DESC LIMIT 120`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT pa.id, pa.invoice_id, pa.internal_transaction_reference, pa.remita_rrr,
+                pa.expected_amount::FLOAT8 as expected_amount, pa.status, pa.checkout_mode,
+                pa.gateway_status_code, pa.retry_count, pa.failure_reason, pa.initiated_at, pa.last_checked_at, pa.verified_at,
+                inv.invoice_number, inv.payer_name, inv.fee_category
+         FROM payment_attempts pa
+         LEFT JOIN invoices inv ON inv.id = pa.invoice_id
+         ORDER BY pa.created_at DESC LIMIT 100`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT vp.*, vp.amount_received::FLOAT8 as amount_received,
+                inv.invoice_number, inv.payer_name, rc.id as receipt_id, rc.receipt_number
+         FROM verified_payments vp
+         LEFT JOIN invoices inv ON inv.id = vp.invoice_id
+         LEFT JOIN receipts rc ON rc.verified_payment_id = vp.id
+         ORDER BY vp.created_at DESC LIMIT 80`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT ia.*, ia.previous_total::FLOAT8 as previous_total,
+                ia.adjustment_amount::FLOAT8 as adjustment_amount, ia.new_total::FLOAT8 as new_total,
+                inv.invoice_number, inv.payer_name, u.full_name as performed_by_name
+         FROM invoice_adjustments ia
+         JOIN invoices inv ON inv.id = ia.invoice_id
+         LEFT JOIN users u ON u.id = ia.performed_by_user_id
+         ORDER BY ia.created_at DESC LIMIT 60`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT rc.*, rc.amount::FLOAT8 as amount, inv.invoice_number
+         FROM receipts rc
+         LEFT JOIN invoices inv ON inv.id = rc.invoice_id
+         ORDER BY rc.issued_at DESC LIMIT 80`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT rr.*, u.full_name as actor_name
+         FROM reconciliation_runs rr
+         LEFT JOIN users u ON u.id = rr.actor_user_id
+         ORDER BY rr.started_at DESC LIMIT 20`
+      ),
+      db.query('SELECT * FROM fee_categories WHERE is_active = TRUE ORDER BY id ASC'),
+      db.query('SELECT * FROM academic_sessions ORDER BY name DESC'),
+      db.query(
+        `SELECT ap.*, ac.name as session_name
+         FROM academic_periods ap JOIN academic_sessions ac ON ac.id = ap.session_id
+         ORDER BY ac.name DESC, ap.sequence_order ASC`
+      ),
+      db.query('SELECT * FROM classes ORDER BY level_order ASC'),
+      db.query(
+        `SELECT ca.id, ca.arm_name, c.name as class_name
+         FROM class_arms ca JOIN classes c ON c.id = ca.class_id
+         ORDER BY c.level_order ASC, ca.arm_name ASC`
+      ),
+      db.query(
+        `SELECT s.id, s.admission_number, s.first_name, s.last_name, c.name as class_name, ca.arm_name
+         FROM students s
+         LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.academic_period_id = (SELECT id FROM academic_periods WHERE is_active = TRUE LIMIT 1)
+         LEFT JOIN class_arms ca ON ca.id = se.class_arm_id
+         LEFT JOIN classes c ON c.id = ca.class_id
+         WHERE s.academic_status = 'ACTIVE'
+         ORDER BY s.last_name ASC LIMIT 200`
+      ),
+    ]);
+
+    const totalInvoiced = invoices.reduce((sum, i) => sum + Number(i.total_amount || 0), 0);
+    const totalCollected = invoices.reduce((sum, i) => sum + Number(i.amount_paid || 0), 0);
+    const totalOutstanding = Math.max(0, totalInvoiced - totalCollected);
+    const pendingRrrAttempts = attempts.filter((a) =>
+      ['PENDING', 'VERIFYING', 'VERIFICATION_UNAVAILABLE'].includes(String(a.status))
+    ).length;
+
+    res.json({
+      configStatus,
+      summary: {
+        totalInvoiced,
+        totalCollected,
+        totalOutstanding,
+        invoiceCount: invoices.length,
+        pendingRrrAttempts,
+        verifiedPaymentsCount: verifiedPayments.length,
+      },
+      invoices,
+      attempts,
+      verifiedPayments,
+      adjustments,
+      receipts,
+      reconciliationRuns,
+      feeCategories,
+      sessions,
+      periods,
+      classes,
+      classArms,
+      students,
+    });
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.post('/admin/charges', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!hasFinancialPrivilege(req.user) && !req.user!.permissions.includes('payment.reconcile')) {
+    res.status(403).json({ error: 'Only authorized Finance / Bursar officers may assign fee charges.' });
+    return;
+  }
+
+  const parsed = assignFeeChargeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const formatted = formatZodFieldErrors(parsed.error);
+    res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+    return;
+  }
+
+  const d = parsed.data;
+  try {
+    const scopeMap: Record<string, 'SINGLE_STUDENT' | 'SELECTED_STUDENTS' | 'CLASS_ARM' | 'ALL_ACTIVE'> = {
+      STUDENT: 'SINGLE_STUDENT',
+      SELECTED_STUDENTS: 'SELECTED_STUDENTS',
+      CLASS_ARM: 'CLASS_ARM',
+      ALL_ACTIVE: 'ALL_ACTIVE',
+    };
+
+    const result = await invoiceService.assignAdditionalOrTuitionCharge({
+      feeCategoryId: d.feeCategoryId,
+      targetScope: scopeMap[d.targetScope],
+      classArmId: d.classArmId,
+      studentId: d.studentId,
+      studentIds: d.studentIds,
+      academicPeriodId: d.periodId,
+      amount: d.amount,
+      dueDate: d.dueDate,
+      description: d.description,
+      isMandatory: d.isMandatory ?? true,
+      actorUserId: req.user!.id,
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorName: req.user!.fullName,
+      action: 'BURSARY_CHARGE_BATCH_ASSIGNED',
+      entityType: 'fee_obligation_batch',
+      entityId: result.chargeBatchKey,
+      newValue: `Assigned=${result.assignedCount} Skipped=${result.skippedDuplicates} Amount=NGN ${d.amount}`,
+    });
+
+    res.status(201).json(result);
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.post('/admin/manual-payment', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!req.user!.roles.includes('SUPER_ADMIN') && !req.user!.permissions.includes('payment.reconcile')) {
+    res.status(403).json({ error: 'Only Bursar / Finance Officers may record manual bank payments.' });
+    return;
+  }
+
+  const parsed = manualBankPaymentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const formatted = formatZodFieldErrors(parsed.error);
+    res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+    return;
+  }
+
+  const d = parsed.data;
+  try {
+    const inv = await db.queryOne<{ fee_obligation_id: number | null }>(
+      'SELECT fee_obligation_id FROM invoices WHERE id = $1',
+      [d.invoiceId]
+    );
+    if (!inv || !inv.fee_obligation_id) {
+      res.status(400).json({ error: 'Manual bank settlement currently applies to student fee obligation invoices.' });
+      return;
+    }
+
+    const mappedMethod =
+      d.paymentChannel === 'POS'
+        ? 'POS_BURSARY'
+        : d.paymentChannel === 'BANK_TELLER'
+          ? 'BANK_TELLER'
+          : 'BANK_TRANSFER';
+
+    const result = await centralPaymentService.recordManualBankPayment({
+      obligationId: Number(inv.fee_obligation_id),
+      amount: d.amount,
+      method: mappedMethod,
+      reference: d.bankReference,
+      evidenceNote: d.note,
+      actorUserId: req.user!.id,
+      actorName: req.user!.fullName,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.post('/admin/adjustments', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!req.user!.roles.includes('SUPER_ADMIN') && !req.user!.permissions.includes('payment.reconcile')) {
+    res.status(403).json({ error: 'Only Bursar / Finance Officers may apply invoice adjustments.' });
+    return;
+  }
+
+  const parsed = invoiceAdjustmentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const formatted = formatZodFieldErrors(parsed.error);
+    res.status(400).json({ error: formatted.message, code: 'VALIDATION_ERROR', fields: formatted.fields });
+    return;
+  }
+
+  const d = parsed.data;
+  try {
+    const signedAmount =
+      d.adjustmentType === 'CORRECTION' && d.direction === 'CREDIT_REDUCE' ? -Math.abs(d.amount) : d.amount;
+
+    const updated = await centralPaymentService.applyInvoiceAdjustment({
+      invoiceId: d.invoiceId,
+      adjustmentType: d.adjustmentType,
+      amount: signedAmount,
+      reason: d.reason,
+      actorUserId: req.user!.id,
+      actorName: req.user!.fullName,
+    });
+    res.json({ invoice: updated });
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.post('/admin/reconcile', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!req.user!.roles.includes('SUPER_ADMIN') && !req.user!.permissions.includes('payment.reconcile')) {
+    res.status(403).json({ error: 'Only Bursar / Finance Officers may trigger payment reconciliation.' });
+    return;
+  }
+
+  try {
+    const summary = await paymentReconciliationService.reconcilePendingAttempts({
+      triggerSource: 'ADMIN_MANUAL',
+      actorUserId: req.user!.id,
+      actorName: req.user!.fullName,
+      batchSize: 25,
+      ignoreBackoff: true,
+    });
+    res.json(summary);
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+async function handleCronReconcile(req: AuthenticatedRequest, res: import('express').Response) {
+  const cronSecret = (process.env.CRON_SECRET || '').trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  let isAuthorizedCron = false;
+  if (cronSecret && token) {
+    const a = Buffer.from(cronSecret);
+    const b = Buffer.from(token);
+    isAuthorizedCron = a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  if (!isAuthorizedCron) {
+    // Allow authenticated finance staff manual check as fallback if not invoked by Vercel Cron
+    if (token) {
+      await new Promise<void>((resolve) => {
+        authenticateMiddleware(req, res, () => resolve());
+      });
+      if (res.headersSent) return;
+    }
+    if (!req.user || (!req.user.roles.includes('SUPER_ADMIN') && !req.user.permissions.includes('payment.reconcile'))) {
+      res.status(401).json({ error: 'Valid CRON_SECRET or finance officer authorization required.' });
+      return;
+    }
+  }
+
+  try {
+    const summary = await paymentReconciliationService.reconcilePendingAttempts({
+      triggerSource: 'SCHEDULED_WORKER',
+      actorUserId: req.user?.id ?? null,
+      actorName: req.user?.fullName ?? 'Vercel Cron Reconciliation Worker',
+      batchSize: 30,
+      ignoreBackoff: false,
+    });
+    res.json(summary);
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+}
+
+paymentsRouter.get('/reconcile/cron', handleCronReconcile);
+paymentsRouter.post('/reconcile/cron', handleCronReconcile);
+
+paymentsRouter.get('/admin/remita/billers', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!hasFinancialPrivilege(req.user)) {
+    res.status(403).json({ error: 'Bursary authorization required.' });
+    return;
+  }
+  try {
+    const result = await remitaAdapter.discoverBillers();
+    res.json(result);
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.get('/admin/remita/service-types', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!hasFinancialPrivilege(req.user)) {
+    res.status(403).json({ error: 'Bursary authorization required.' });
+    return;
+  }
+  const billerId = String(req.query.billerId || '').trim();
+  if (!billerId) {
+    res.status(400).json({ error: 'billerId query parameter is required.' });
+    return;
+  }
+  try {
+    const serviceTypes = await remitaAdapter.discoverServiceTypes(billerId);
+    res.json({ serviceTypes });
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
+  }
+});
+
+paymentsRouter.get('/admin/remita/custom-fields', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
+  if (!hasFinancialPrivilege(req.user)) {
+    res.status(403).json({ error: 'Bursary authorization required.' });
+    return;
+  }
+  const serviceTypeId = String(req.query.serviceTypeId || '').trim();
+  if (!serviceTypeId) {
+    res.status(400).json({ error: 'serviceTypeId query parameter is required.' });
+    return;
+  }
+  try {
+    const schema = await remitaAdapter.inspectServiceCustomFields(serviceTypeId);
+    res.json({ serviceType: schema });
+  } catch (err) {
+    sendErrorResponse(res, err, req.requestId);
   }
 });

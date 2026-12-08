@@ -5,13 +5,21 @@ export class ApiError extends Error {
   status: number;
   code?: string;
   missingVars?: string[];
+  fields?: Record<string, string>;
 
-  constructor(message: string, status: number, code?: string, missingVars?: string[]) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    missingVars?: string[],
+    fields?: Record<string, string>
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.missingVars = missingVars;
+    this.fields = fields;
   }
 }
 
@@ -41,12 +49,14 @@ export async function apiFetch<T = unknown>(url: string, options: RequestInit = 
         error?: string;
         code?: string;
         missingVars?: string[];
+        fields?: Record<string, string>;
       };
       throw new ApiError(
         errJson.error || `Request failed (${response.status})`,
         response.status,
         errJson.code,
-        errJson.missingVars
+        errJson.missingVars,
+        errJson.fields
       );
     }
     throw new ApiError(`Request failed (${response.status})`, response.status);
@@ -62,8 +72,17 @@ export async function apiFetch<T = unknown>(url: string, options: RequestInit = 
   return textBody as unknown as T;
 }
 
+export type SignedDownloadResourceType =
+  | 'REPORT_CARD'
+  | 'RECEIPT'
+  | 'INVOICE'
+  | 'ADMISSION_FORM'
+  | 'ADMISSION_DOC'
+  | 'TEACHER_TIMETABLE'
+  | 'CLASS_TIMETABLE';
+
 export async function downloadSignedResource(
-  resourceType: 'REPORT_CARD' | 'RECEIPT' | 'ADMISSION_FORM' | 'ADMISSION_DOC',
+  resourceType: SignedDownloadResourceType,
   resourceId: number,
   fallbackFilename: string
 ): Promise<void> {
@@ -74,7 +93,14 @@ export async function downloadSignedResource(
 
   const resp = await fetch(downloadUrl);
   if (!resp.ok) {
-    throw new Error('Unable to download protected document.');
+    let errMsg = 'Unable to download protected document.';
+    try {
+      const json = (await resp.json()) as { error?: string };
+      if (json.error) errMsg = json.error;
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(errMsg);
   }
   const blob = await resp.blob();
   const objectUrl = URL.createObjectURL(blob);

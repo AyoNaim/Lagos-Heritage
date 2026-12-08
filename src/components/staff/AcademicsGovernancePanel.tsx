@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Award, Calendar, Settings, ShieldAlert } from 'lucide-react';
+import { Award, Calendar, Download, Settings, ShieldAlert, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiFetch } from '../../lib/api.ts';
+import { apiFetch, downloadSignedResource } from '../../lib/api.ts';
 import {
   Dialog,
   DialogContent,
@@ -164,6 +164,10 @@ export function AcademicsGovernancePanel({ onRefreshOverview }: { onRefreshOverv
 
   const handleAddTimetable = async (e: FormEvent) => {
     e.preventDefault();
+    if (ttForm.endTime <= ttForm.startTime) {
+      toast.error('End time must be strictly after start time.');
+      return;
+    }
     await toast.promise(
       apiFetch<{ message: string }>('/api/admin/academics/timetables', {
         method: 'POST',
@@ -176,6 +180,22 @@ export function AcademicsGovernancePanel({ onRefreshOverview }: { onRefreshOverv
         loading: 'Checking timetable clashes & scheduling slot...',
         success: (res) => res.message,
         error: (err) => (err instanceof Error ? err.message : 'Timetable conflict detected.'),
+      }
+    );
+  };
+
+  const handleDeleteTimetableSlot = async (slotId: number) => {
+    await toast.promise(
+      apiFetch<{ message: string }>(`/api/admin/academics/timetables/${slotId}`, {
+        method: 'DELETE',
+      }).then(async (res) => {
+        await load();
+        return res;
+      }),
+      {
+        loading: 'Removing timetable slot...',
+        success: (res) => res.message,
+        error: (err) => (err instanceof Error ? err.message : 'Unable to delete slot.'),
       }
     );
   };
@@ -375,10 +395,85 @@ export function AcademicsGovernancePanel({ onRefreshOverview }: { onRefreshOverv
                 className="px-3 py-2 rounded-lg border border-slate-300"
                 placeholder="Venue (e.g. Room S101)"
               />
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Start Time</label>
+                <input
+                  type="time"
+                  required
+                  value={ttForm.startTime}
+                  onChange={(e) => setTtForm({ ...ttForm, startTime: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">End Time</label>
+                <input
+                  type="time"
+                  required
+                  value={ttForm.endTime}
+                  onChange={(e) => setTtForm({ ...ttForm, endTime: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
             </div>
-            <button type="submit" className="px-4 py-2 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-emerald-900">
-              Schedule Timetable Slot
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#14532D] text-white text-xs font-medium hover:bg-emerald-900">
+                Schedule Timetable Slot
+              </button>
+              {ttForm.classArmId > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    toast.promise(
+                      downloadSignedResource(
+                        'CLASS_TIMETABLE',
+                        ttForm.classArmId,
+                        `class-timetable-${ttForm.classArmId}.pdf`
+                      ),
+                      {
+                        loading: 'Generating Class Timetable PDF...',
+                        success: 'Class Timetable PDF downloaded.',
+                        error: (e) => (e instanceof Error ? e.message : 'Download failed.'),
+                      }
+                    )
+                  }
+                  className="px-4 py-2 rounded-lg border border-slate-300 text-slate-800 text-xs font-medium hover:bg-slate-50 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download Selected Arm PDF
+                </button>
+              )}
+            </div>
+
+            {acadData.timetables.length > 0 && (
+              <div className="border-t border-slate-200 pt-3 space-y-2">
+                <p className="text-xs font-semibold text-slate-700">
+                  Scheduled Slots ({acadData.timetables.length})
+                </p>
+                <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 text-xs">
+                  {acadData.timetables.slice(0, 40).map((slot) => (
+                    <div key={slot.id} className="py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-900">
+                          {slot.class_name} {slot.arm_name}
+                        </span>{' '}
+                        · {slot.subject_name} ({slot.teacher_name})
+                        <div className="font-mono text-[11px] text-slate-500">
+                          {slot.day_of_week} P{slot.period_number} · {slot.start_time}–{slot.end_time} · {slot.venue}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTimetableSlot(slot.id)}
+                        className="p-1.5 text-red-700 hover:bg-red-50 rounded shrink-0"
+                        title="Remove slot"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </form>
 
           <div className="lg:col-span-5 bg-[#FCFBF8] border border-[#C8C4BA] p-4 sm:p-6 space-y-4">

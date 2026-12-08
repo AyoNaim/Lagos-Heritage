@@ -324,8 +324,9 @@ export class InvoiceService {
 
   async assignAdditionalOrTuitionCharge(params: {
     feeCategoryId: number;
-    targetScope: 'CLASS' | 'SINGLE_STUDENT' | 'SELECTED_STUDENTS';
+    targetScope: 'CLASS' | 'CLASS_ARM' | 'SINGLE_STUDENT' | 'SELECTED_STUDENTS' | 'ALL_ACTIVE';
     classId?: number;
+    classArmId?: number;
     studentId?: number;
     studentIds?: number[];
     academicPeriodId: number;
@@ -386,6 +387,23 @@ export class InvoiceService {
            JOIN students s ON s.id = se.student_id
            WHERE ca.class_id = $1 AND se.academic_period_id = $2 AND se.status = 'ENROLLED' AND s.academic_status = 'ACTIVE'`,
           [params.classId!, params.academicPeriodId]
+        );
+        targetStudentIds = rows.map((r) => Number(r.student_id));
+      } else if (params.targetScope === 'CLASS_ARM') {
+        if (!params.classArmId) throw new Error('Class arm is required for class-arm billing.');
+        const rows = await tx.query<{ student_id: number }>(
+          `SELECT se.student_id FROM student_enrollments se
+           JOIN students s ON s.id = se.student_id
+           WHERE se.class_arm_id = $1 AND se.academic_period_id = $2 AND se.status = 'ENROLLED' AND s.academic_status = 'ACTIVE'`,
+          [params.classArmId, params.academicPeriodId]
+        );
+        targetStudentIds = rows.map((r) => Number(r.student_id));
+      } else if (params.targetScope === 'ALL_ACTIVE') {
+        const rows = await tx.query<{ student_id: number }>(
+          `SELECT DISTINCT se.student_id FROM student_enrollments se
+           JOIN students s ON s.id = se.student_id
+           WHERE se.academic_period_id = $1 AND se.status = 'ENROLLED' AND s.academic_status = 'ACTIVE'`,
+          [params.academicPeriodId]
         );
         targetStudentIds = rows.map((r) => Number(r.student_id));
       } else if (params.targetScope === 'SINGLE_STUDENT') {

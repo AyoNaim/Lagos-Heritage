@@ -63,7 +63,10 @@ publicRouter.get('/bootstrap', async (_req, res) => {
          ORDER BY sp.leadership_rank ASC`
       ),
       db.query('SELECT * FROM v_class_populations ORDER BY level_order ASC, arm_name ASC'),
-      db.queryOne('SELECT * FROM v_institutional_metrics'),
+      db.queryOne(
+        `SELECT active_students, active_staff, total_classes, total_arms
+         FROM v_institutional_metrics`
+      ),
     ]);
 
     const photosByAlbum = new Map<number, Array<Record<string, unknown>>>();

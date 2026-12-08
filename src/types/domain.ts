@@ -61,9 +61,9 @@ export interface InstitutionalMetrics {
   active_staff: number;
   total_classes: number;
   total_arms: number;
-  pending_admissions: number;
-  total_billed: number;
-  total_collected: number;
+  pending_admissions?: number;
+  total_billed?: number;
+  total_collected?: number;
 }
 
 export interface StaffDirectoryEntry {
