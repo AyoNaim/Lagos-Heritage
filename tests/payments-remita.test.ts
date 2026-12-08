@@ -7,6 +7,7 @@ import { resolveRemitaServerConfig } from '../server/providers/remita/remita-con
 import { normalizeRemitaStatusResponse } from '../server/providers/remita/remita-status.ts';
 import { validateGenerateRrrPayload, verifyWebhookSignature } from '../server/providers/remita/remita-validation.ts';
 import { RemitaAdapter } from '../server/providers/remita/remita-adapter.ts';
+import { centralPaymentService } from '../server/services/payments/payment-service.ts';
 
 const ENV_SNAPSHOT = { ...process.env };
 
@@ -240,6 +241,119 @@ describe('Admin Finance /api/payments/admin/overview Route', () => {
       assert.ok(executedSql.some((s) => s.includes('FROM invoices inv')));
     } finally {
       server.close();
+      queryOneMock.mock.restore();
+      queryMock.mock.restore();
+    }
+  });
+
+  it('accepts stringified PostgreSQL BIGINT obligationId on POST /api/payments/initiate', async () => {
+    process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/lagos_heritage_test';
+    process.env.REMITA_PUBLIC_KEY = 'QzAwMDAyNzEyNTl8MTEwNjE4NjF8OTlkMmJkNDk3';
+    process.env.REMITA_SECRET_KEY = 'sk_test_only_two_keys';
+
+    const queryOneMock = mock.method(db, 'queryOne', async (sql: string) => {
+      if (sql.includes('FROM sessions')) {
+        return { user_id: 11, expires_at: new Date(Date.now() + 60_000).toISOString(), revoked: false };
+      }
+      if (sql.includes('FROM users WHERE id =')) {
+        return {
+          id: 11,
+          email: 'parent@lagosheritage.edu.ng',
+          username: 'parent1',
+          full_name: 'Mrs. Folake Adeyemi',
+          phone: '+2348030001111',
+          status: 'ACTIVE',
+        };
+      }
+      if (sql.includes('FROM school_settings')) {
+        return { allow_part_payment: true };
+      }
+      if (sql.includes('FROM student_fee_obligations')) {
+        return { student_id: 1 };
+      }
+      if (sql.includes('FROM students WHERE id =')) {
+        return { user_id: 99 };
+      }
+      if (sql.includes('FROM student_guardians')) {
+        return { id: 1, is_financial_contact: true, is_academic_contact: true, can_view_results: true };
+      }
+      return null;
+    });
+
+    const queryMock = mock.method(db, 'query', async (sql: string) => {
+      if (sql.includes('FROM roles r')) {
+        return [{ code: 'GUARDIAN' }];
+      }
+      if (sql.includes('FROM permissions p')) {
+        return [];
+      }
+      if (sql.includes('FROM user_permission_overrides')) {
+        return [];
+      }
+      return [];
+    });
+
+    let capturedObligationId: unknown;
+    const initiateMock = mock.method(
+      centralPaymentService,
+      'initiatePayment',
+      async (input: { obligationId?: number }) => {
+        capturedObligationId = input.obligationId;
+        return {
+          invoiceId: 10,
+          invoiceNumber: 'INV-2026-0010',
+          attemptId: 20,
+          transactionId: 30,
+          internalRef: 'LHC-TX-20261208-001',
+          rrr: null,
+          reusedExistingRrr: false,
+          amount: 120000,
+          amountKobo: 12000000,
+          currency: 'NGN' as const,
+          paymentCategory: 'Termly Tuition Fee',
+          checkoutMode: 'REMITA_INLINE_JS',
+          status: 'RRR_GENERATED',
+          expiresAt: null,
+          instructions: 'Proceed with Remita inline payment.',
+          supportsInlineCheckout: true,
+          inlineConfig: {
+            publicKey: process.env.REMITA_PUBLIC_KEY!,
+            scriptUrl: 'https://login.remita.net/payment/v1/remita-pay-inline.bundle.js',
+            transactionId: 'LHC-TX-20261208-001',
+            amount: 120000,
+            email: 'parent@lagosheritage.edu.ng',
+            firstName: 'Folake',
+            lastName: 'Adeyemi',
+            narration: 'Termly Tuition Fee',
+          },
+        };
+      }
+    );
+
+    const app = createApp({ ensureDbOnRequest: false });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address() as import('node:net').AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/payments/initiate`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-guardian-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ purposeType: 'STUDENT_FEE', obligationId: '2' }),
+      });
+
+      assert.equal(response.status, 201);
+      assert.equal(capturedObligationId, 2);
+      const body = (await response.json()) as { rrr: string | null; internalRef: string };
+      assert.equal(body.rrr, null);
+      assert.equal(body.internalRef, 'LHC-TX-20261208-001');
+    } finally {
+      server.close();
+      initiateMock.mock.restore();
       queryOneMock.mock.restore();
       queryMock.mock.restore();
     }

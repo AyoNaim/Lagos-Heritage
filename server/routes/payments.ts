@@ -8,6 +8,7 @@ import {
   formatZodFieldErrors,
   invoiceAdjustmentSchema,
   manualBankPaymentSchema,
+  positiveIntId,
 } from '../../shared/contracts.ts';
 import { db, getSupabaseAdmin, UPLOAD_DIR } from '../db/supabase.ts';
 import {
@@ -111,8 +112,8 @@ paymentsRouter.get('/invoices', authenticateMiddleware, async (req: Authenticate
 
 const createInvoiceSchema = z.object({
   purposeType: z.enum(['STUDENT_FEE', 'ADMISSION_FEE', 'ACCEPTANCE_FEE']),
-  obligationId: z.number().int().positive().optional(),
-  applicationId: z.number().int().positive().optional(),
+  obligationId: positiveIntId.optional(),
+  applicationId: positiveIntId.optional(),
 });
 
 paymentsRouter.post('/invoices', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
@@ -165,17 +166,22 @@ paymentsRouter.post('/invoices', authenticateMiddleware, async (req: Authenticat
 });
 
 const initiateSchema = z.object({
-  invoiceId: z.number().int().positive().optional(),
+  invoiceId: positiveIntId.optional(),
   purposeType: z.enum(['STUDENT_FEE', 'ADMISSION_FEE', 'ACCEPTANCE_FEE']).optional(),
-  obligationId: z.number().int().positive().optional(),
-  applicationId: z.number().int().positive().optional(),
-  requestedAmount: z.number().positive().optional(),
+  obligationId: positiveIntId.optional(),
+  applicationId: positiveIntId.optional(),
+  requestedAmount: z.coerce.number().positive().optional(),
 });
 
 paymentsRouter.post('/initiate', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {
   const parsed = initiateSchema.safeParse(req.body);
   if (!parsed.success || (!parsed.data.invoiceId && !parsed.data.purposeType)) {
-    res.status(400).json({ error: 'Invalid payment initiation request.' });
+    const formatted = !parsed.success ? formatZodFieldErrors(parsed.error) : null;
+    res.status(400).json({
+      error: formatted?.message || 'Invalid payment initiation request.',
+      code: 'VALIDATION_ERROR',
+      ...(formatted ? { fields: formatted.fields } : {}),
+    });
     return;
   }
 
@@ -447,7 +453,7 @@ const signedSchema = z.object({
     'TEACHER_TIMETABLE',
     'CLASS_TIMETABLE',
   ]),
-  resourceId: z.number().int().positive(),
+  resourceId: positiveIntId,
 });
 
 paymentsRouter.post('/signed-downloads', authenticateMiddleware, async (req: AuthenticatedRequest, res) => {

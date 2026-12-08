@@ -76,7 +76,7 @@ export const timetableSlotSchema = z
     subjectId: positiveIntId,
     teacherUserId: positiveIntId,
     dayOfWeek: z.enum(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']),
-    periodNumber: z.number().int().min(1).max(9),
+    periodNumber: z.coerce.number().int().min(1).max(9),
     startTime: hhmmTimeSchema,
     endTime: hhmmTimeSchema,
     venue: z.string().trim().min(2, 'Venue / room is required.').max(80),
@@ -132,14 +132,14 @@ export const assignFeeChargeSchema = z.object({
   studentIds: z.array(positiveIntId).optional(),
   classArmId: positiveIntId.optional(),
   description: z.string().trim().min(3, 'Charge description is required.').max(200),
-  amount: z.number().positive('Amount must be greater than zero.'),
+  amount: z.coerce.number().positive('Amount must be greater than zero.'),
   dueDate: isoDateSchema,
   isMandatory: z.boolean().optional(),
 });
 
 export const manualBankPaymentSchema = z.object({
   invoiceId: positiveIntId,
-  amount: z.number().positive('Amount must be greater than zero.'),
+  amount: z.coerce.number().positive('Amount must be greater than zero.'),
   paymentChannel: z.enum(['BANK_TELLER', 'BANK_TRANSFER', 'POS', 'CHEQUE', 'MANUAL_CASH']).default('BANK_TRANSFER'),
   bankReference: z.string().trim().min(3, 'Bank reference / teller number is required.').max(120),
   paymentDate: z.string().trim().optional(),
@@ -149,7 +149,7 @@ export const manualBankPaymentSchema = z.object({
 export const invoiceAdjustmentSchema = z.object({
   invoiceId: positiveIntId,
   adjustmentType: z.enum(['DISCOUNT', 'SCHOLARSHIP', 'WAIVER', 'CORRECTION', 'REFUND', 'REVERSED']),
-  amount: z.number().positive('Adjustment amount must be greater than zero.'),
+  amount: z.coerce.number().positive('Adjustment amount must be greater than zero.'),
   direction: z.enum(['CREDIT_REDUCE', 'DEBIT_INCREASE']).optional(),
   reason: z.string().trim().min(5, 'Detailed justification is required for invoice adjustments.').max(400),
   referenceCode: z.string().trim().max(100).optional(),

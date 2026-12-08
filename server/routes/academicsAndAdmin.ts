@@ -1206,7 +1206,7 @@ staffAdminRouter.post(
       lastName: z.string().trim().min(2).max(80),
       address: z.string().trim().min(5).max(240),
       academicStatus: z.enum(['ACTIVE', 'TRANSFERRED', 'GRADUATED', 'ARCHIVED']),
-      classArmId: z.number().int().positive().optional(),
+      classArmId: positiveIntId.optional(),
       reason: z.string().trim().min(5, 'Audit reason is mandatory for student identity edits.').max(300),
     });
     const parsed = schema.safeParse(req.body);
@@ -1525,9 +1525,9 @@ staffAdminRouter.post(
   requirePermission('result.correct'),
   async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      resultSubjectId: z.number().int().positive(),
-      componentId: z.number().int().positive(),
-      newScore: z.number().min(0),
+      resultSubjectId: positiveIntId,
+      componentId: positiveIntId,
+      newScore: z.coerce.number().min(0),
       reason: z.string().trim().min(6, 'A documented reason is required for published result corrections.').max(400),
     });
     const parsed = schema.safeParse(req.body);
@@ -1653,9 +1653,9 @@ staffAdminRouter.post(
   requirePermission('payment.reconcile'),
   async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      feeCategoryId: z.number().int().positive(),
-      classId: z.number().int().positive(),
-      amount: z.number().positive(),
+      feeCategoryId: positiveIntId,
+      classId: positiveIntId,
+      amount: z.coerce.number().positive(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       description: z.string().trim().min(3).max(160),
     });
@@ -1712,8 +1712,8 @@ staffAdminRouter.post(
   requirePermission('payment.reconcile'),
   async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      obligationId: z.number().int().positive(),
-      amount: z.number().positive(),
+      obligationId: positiveIntId,
+      amount: z.coerce.number().positive(),
       method: z.enum(['BANK_TRANSFER', 'BANK_TELLER', 'POS_BURSARY']),
       reference: z.string().trim().min(4).max(80),
       evidenceNote: z.string().trim().min(6, 'Supporting reconciliation evidence is mandatory.').max(400),

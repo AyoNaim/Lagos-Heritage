@@ -129,14 +129,15 @@ export function ApplicantPortal({ user, bootstrap }: ApplicantPortalProps) {
     await toast.promise(
       apiFetch<ActiveRemitaPayment>('/api/payments/initiate', {
         method: 'POST',
-        body: JSON.stringify({ purposeType, applicationId }),
+        body: JSON.stringify({ purposeType, applicationId: Number(applicationId) }),
       }).then((payment) => {
         setActivePayment(payment);
         return payment;
       }),
       {
-        loading: 'Generating Remita RRR reference...',
-        success: (p) => `Remita RRR ${p.rrr} generated.`,
+        loading: 'Generating Remita payment reference...',
+        success: (p) =>
+          p.rrr ? `Remita RRR ${p.rrr} generated.` : `Remita checkout ready (${p.internalRef}).`,
         error: (err) => (err instanceof Error ? err.message : 'Unable to initiate Remita payment.'),
       }
     );

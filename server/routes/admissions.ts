@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
+import { positiveIntId } from '../../shared/contracts.ts';
 import { applicationDraftSchema, formatZodFieldErrors } from '../../shared/contracts.ts';
 import { db, getSupabaseAdmin, runInTransaction, UPLOAD_DIR } from '../db/supabase.ts';
 import { parsePositiveIntId, sendErrorResponse } from '../lib/errors.ts';
@@ -514,7 +515,7 @@ admissionsRouter.post(
 );
 
 const enrolSchema = z.object({
-  classArmId: z.number().int().positive(),
+  classArmId: positiveIntId,
   studentEmail: z.string().trim().email().optional().or(z.literal('')),
   activationPin: z.string().trim().min(4).max(12).optional(),
   requireAcceptanceFee: z.boolean().optional(),

@@ -174,7 +174,7 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
         method: 'POST',
         body: JSON.stringify({
           purposeType: 'STUDENT_FEE',
-          obligationId,
+          obligationId: Number(obligationId),
           requestedAmount: parsedAmt && parsedAmt > 0 && parsedAmt <= maxOutstanding ? parsedAmt : undefined,
         }),
       }).then((payment) => {
@@ -183,7 +183,8 @@ export function StudentGuardianPortal({ activeTab }: StudentGuardianPortalProps)
       }),
       {
         loading: 'Initiating Remita fee payment...',
-        success: (p) => `RRR ${p.rrr} ready for checkout.`,
+        success: (p) =>
+          p.rrr ? `RRR ${p.rrr} ready for checkout.` : `Remita checkout ready (${p.internalRef}).`,
         error: (err) => (err instanceof Error ? err.message : 'Payment initiation failed.'),
       }
     );
