@@ -50,13 +50,12 @@ export function AdmissionsAdminPanel({ onRefreshOverview }: { onRefreshOverview:
   const load = useCallback(async () => {
     try {
       const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
-      const [admRes, acadRes] = await Promise.all([
-        apiFetch<{ applications: AdminApplication[] }>(`/api/admissions/admin/list${qs}`),
-        apiFetch<{ classArms: ClassArmOption[] }>('/api/admin/academics'),
-      ]);
+      const admRes = await apiFetch<{ applications: AdminApplication[]; classArms?: ClassArmOption[] }>(
+        `/api/admissions/admin/list${qs}`
+      );
       setApplications(admRes.applications);
       setClassArms(
-        acadRes.classArms.map((ca) => ({
+        (admRes.classArms || []).map((ca) => ({
           id: Number(ca.class_arm_id || ca.id || 0),
           class_name: ca.class_name,
           arm_name: ca.arm_name,

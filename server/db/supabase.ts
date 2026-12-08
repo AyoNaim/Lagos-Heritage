@@ -102,6 +102,28 @@ export class DbSession {
     const res = await this.executor.query(sql, params);
     return { rowCount: res.rowCount ?? 0, rows: res.rows };
   }
+
+  /**
+   * Executes multiple sequential queries on a single leased PoolClient in production
+   * to prevent pool contention in serverless environments, while preserving direct
+   * instance method mocks in unit tests.
+   */
+  async withConnection<T>(fn: (session: DbSession) => Promise<T>): Promise<T> {
+    const hasMockedMethods =
+      Object.prototype.hasOwnProperty.call(this, 'query') ||
+      Object.prototype.hasOwnProperty.call(this, 'queryOne') ||
+      Object.prototype.hasOwnProperty.call(this, 'execute');
+    if (hasMockedMethods || this.executor !== lazyPoolExecutor) {
+      return fn(this);
+    }
+
+    const client = await getPgPool().connect();
+    try {
+      return await fn(new DbSession(client));
+    } finally {
+      client.release();
+    }
+  }
 }
 
 const lazyPoolExecutor = {
@@ -157,8 +179,28 @@ export async function initializeSupabaseSchema(): Promise<void> {
     )
   `);
 
-  const appliedRes = await pool.query<{ version: string }>('SELECT version FROM schema_migrations');
-  const applied = new Set(appliedRes.rows.map((r) => r.version));
+  // Normalize if an earlier manual SQL run created `filename` instead of `version`
+  await pool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'schema_migrations' AND column_name = 'version'
+      ) THEN
+        ALTER TABLE schema_migrations ADD COLUMN version TEXT;
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'schema_migrations' AND column_name = 'filename'
+        ) THEN
+          UPDATE schema_migrations SET version = filename WHERE version IS NULL;
+        END IF;
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_schema_migrations_version ON schema_migrations(version);
+      END IF;
+    END $$;
+  `);
+
+  const appliedRes = await pool.query<{ version: string | null }>('SELECT version FROM schema_migrations WHERE version IS NOT NULL');
+  const applied = new Set(appliedRes.rows.map((r) => String(r.version)));
 
   for (const file of files) {
     if (applied.has(file)) {

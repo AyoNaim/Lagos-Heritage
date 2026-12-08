@@ -94,9 +94,94 @@ describe('Timetable PDF Generation & Bulk Scores', () => {
   });
 });
 
-describe('Vercel Serverless App Factory', () => {
+describe('Vercel Serverless App Factory & Admin Academics Route', () => {
   it('constructs Express application cleanly with serverless options enabled', () => {
     const app = createApp({ ensureDbOnRequest: true });
     assert.equal(typeof app, 'function');
+  });
+
+  it('serves GET /api/admin/academics without ambiguous SQL ORDER BY columns and falls back if view is missing', async () => {
+    const prevDbUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/lagos_heritage_test';
+    const executedSql: string[] = [];
+
+    const queryOneMock = mock.method(db, 'queryOne', async (sql: string) => {
+      executedSql.push(sql);
+      if (sql.includes('FROM sessions')) {
+        return { user_id: 2, expires_at: new Date(Date.now() + 60_000).toISOString(), revoked: false };
+      }
+      if (sql.includes('FROM users WHERE id =')) {
+        return {
+          id: 2,
+          email: 'academic@lagosheritage.edu.ng',
+          username: 'academic_admin',
+          full_name: 'Academic Admin',
+          phone: null,
+          status: 'ACTIVE',
+        };
+      }
+      if (sql.includes('FROM school_settings')) {
+        return { id: 1, academic_period_label: 'Term', allow_submit_before_fee: false, allow_part_payment: true };
+      }
+      return null;
+    });
+
+    const queryMock = mock.method(db, 'query', async (sql: string) => {
+      executedSql.push(sql);
+      if (sql.includes('FROM roles r')) {
+        return [{ code: 'ACADEMIC_ADMIN' }];
+      }
+      if (sql.includes('FROM permissions p')) {
+        return [{ code: 'timetable.manage' }, { code: 'settings.manage' }, { code: 'result.approve' }];
+      }
+      if (sql.includes('FROM user_permission_overrides')) {
+        return [];
+      }
+      if (sql.includes('FROM v_class_populations')) {
+        const err = new Error('relation "v_class_populations" does not exist') as Error & { code: string };
+        err.code = '42P01';
+        throw err;
+      }
+      if (sql.includes('FROM classes c') && sql.includes('JOIN class_arms ca')) {
+        return [{ class_id: 1, class_name: 'JSS 1', class_arm_id: 1, arm_name: 'A', active_population: 0 }];
+      }
+      if (sql.includes('FROM grading_scales')) {
+        assert.equal(sql.includes('SELECT *'), false, 'grading_scales query must not mix SELECT * with aliased min_score');
+        return [{ id: 1, grade: 'A1', min_score: 75, max_score: 100, remark: 'Excellent' }];
+      }
+      if (sql.includes('FROM assessment_components')) {
+        assert.equal(sql.includes('SELECT *'), false, 'assessment_components query must select explicit columns');
+        return [{ id: 1, name: 'Exam', code: 'EXAM', max_score: 60, sort_order: 4, is_exam: true, is_active: true }];
+      }
+      return [];
+    });
+
+    const app = createApp({ ensureDbOnRequest: false });
+    const server = await new Promise<import('node:http').Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address() as import('node:net').AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/admin/academics`, {
+        headers: { Authorization: 'Bearer test-academic-token' },
+      });
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as Record<string, unknown>;
+      assert.ok(body.settings);
+      assert.ok(Array.isArray(body.classArms) && body.classArms.length === 1);
+      assert.ok(Array.isArray(body.gradingScales) && body.gradingScales.length === 1);
+      assert.ok(Array.isArray(body.components) && body.components.length === 1);
+      assert.ok(executedSql.some((s) => s.includes('FROM grading_scales')));
+    } finally {
+      server.close();
+      queryOneMock.mock.restore();
+      queryMock.mock.restore();
+      if (prevDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = prevDbUrl;
+      }
+    }
   });
 });

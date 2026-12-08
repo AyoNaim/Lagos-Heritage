@@ -1700,50 +1700,90 @@ staffAdminRouter.get(
   '/admin/academics',
   authenticateMiddleware,
   requirePermission('timetable.manage', 'settings.manage', 'result.approve', 'result.publish', 'content.publish'),
-  async (_req, res) => {
+  async (req: AuthenticatedRequest, res) => {
     try {
-      const [settings, sessions, periods, classes, classArms, subjects, teachers, components, gradingScales, timetables] =
-        await Promise.all([
-          db.queryOne('SELECT * FROM school_settings WHERE id = 1'),
-          db.query('SELECT * FROM academic_sessions ORDER BY name DESC'),
-          db.query(
-            `SELECT ap.*, ap.starts_on::TEXT as starts_on, ap.ends_on::TEXT as ends_on, ac.name as session_name
-             FROM academic_periods ap
-             JOIN academic_sessions ac ON ac.id = ap.session_id ORDER BY ac.name DESC, ap.sequence_order ASC`
-          ),
-          db.query('SELECT * FROM classes ORDER BY level_order ASC'),
-          db.query(
+      const payload = await db.withConnection(async (session) => {
+        const settings = await session.queryOne('SELECT * FROM school_settings WHERE id = 1');
+        const sessions = await session.query('SELECT * FROM academic_sessions ORDER BY name DESC');
+        const periods = await session.query(
+          `SELECT ap.*, ap.starts_on::TEXT as starts_on, ap.ends_on::TEXT as ends_on, ac.name as session_name
+           FROM academic_periods ap
+           JOIN academic_sessions ac ON ac.id = ap.session_id
+           ORDER BY ac.name DESC, ap.sequence_order ASC`
+        );
+        const classes = await session.query('SELECT * FROM classes ORDER BY level_order ASC');
+
+        let classArms: Record<string, unknown>[];
+        try {
+          classArms = await session.query(
             `SELECT vp.*
              FROM v_class_populations vp
              ORDER BY vp.level_order ASC, vp.arm_name ASC`
-          ),
-          db.query('SELECT * FROM subjects ORDER BY department ASC, name ASC'),
-          db.query(
-            `SELECT DISTINCT u.id, u.full_name, u.email, sp.staff_code, sp.designation, sp.department
-             FROM users u
-             JOIN user_roles ur ON ur.user_id = u.id
-             JOIN roles r ON r.id = ur.role_id
-             LEFT JOIN staff_profiles sp ON sp.user_id = u.id
-             WHERE r.code IN ('TEACHER', 'ACADEMIC_ADMIN', 'SUPER_ADMIN')
-             ORDER BY u.full_name ASC`
-          ),
-          db.query('SELECT *, max_score::FLOAT8 as max_score FROM assessment_components ORDER BY sort_order ASC'),
-          db.query('SELECT *, min_score::FLOAT8 as min_score, max_score::FLOAT8 as max_score FROM grading_scales ORDER BY min_score DESC'),
-          db.query(
-            `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name, u.full_name as teacher_name
-             FROM timetables t
-             JOIN class_arms ca ON ca.id = t.class_arm_id
-             JOIN classes c ON c.id = ca.class_id
-             JOIN subjects sub ON sub.id = t.subject_id
-             JOIN users u ON u.id = t.teacher_user_id
-             ORDER BY c.level_order ASC, ca.arm_name ASC, t.period_number ASC`
-          ),
-        ]);
+          );
+        } catch (viewErr) {
+          const pgCode = (viewErr as { code?: string })?.code;
+          if (pgCode !== '42P01') {
+            throw viewErr;
+          }
+          classArms = await session.query(
+            `SELECT c.id AS class_id, c.code AS class_code, c.name AS class_name, c.section, c.level_order,
+                    ca.id AS class_arm_id, ca.arm_name, ca.capacity, ca.class_teacher_user_id,
+                    u.full_name AS class_teacher_name,
+                    0::INTEGER AS active_population
+             FROM classes c
+             JOIN class_arms ca ON ca.class_id = c.id
+             LEFT JOIN users u ON u.id = ca.class_teacher_user_id
+             ORDER BY c.level_order ASC, ca.arm_name ASC`
+          );
+        }
 
-      res.json({ settings, sessions, periods, classes, classArms, subjects, teachers, components, gradingScales, timetables });
+        const subjects = await session.query('SELECT * FROM subjects ORDER BY department ASC, name ASC');
+        const teachers = await session.query(
+          `SELECT DISTINCT u.id, u.full_name, u.email, sp.staff_code, sp.designation, sp.department
+           FROM users u
+           JOIN user_roles ur ON ur.user_id = u.id
+           JOIN roles r ON r.id = ur.role_id
+           LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+           WHERE r.code IN ('TEACHER', 'ACADEMIC_ADMIN', 'SUPER_ADMIN')
+           ORDER BY u.full_name ASC`
+        );
+        const components = await session.query(
+          `SELECT id, name, code, max_score::FLOAT8 as max_score, sort_order, is_exam, is_active
+           FROM assessment_components
+           ORDER BY sort_order ASC`
+        );
+        const gradingScales = await session.query(
+          `SELECT id, grade, min_score::FLOAT8 as min_score, max_score::FLOAT8 as max_score, remark
+           FROM grading_scales
+           ORDER BY min_score DESC`
+        );
+        const timetables = await session.query(
+          `SELECT t.*, c.name as class_name, ca.arm_name, sub.name as subject_name, u.full_name as teacher_name
+           FROM timetables t
+           JOIN class_arms ca ON ca.id = t.class_arm_id
+           JOIN classes c ON c.id = ca.class_id
+           JOIN subjects sub ON sub.id = t.subject_id
+           JOIN users u ON u.id = t.teacher_user_id
+           ORDER BY c.level_order ASC, ca.arm_name ASC, t.period_number ASC`
+        );
+
+        return { settings, sessions, periods, classes, classArms, subjects, teachers, components, gradingScales, timetables };
+      });
+
+      res.json(payload);
     } catch (err) {
-      console.error('[Admin Academics Error]', err);
-      res.status(500).json({ error: 'Unable to load academic configuration.' });
+      const pgErr = err as { code?: string; message?: string };
+      console.error(
+        `[Admin Academics Error][${req.requestId || 'no-req-id'}]`,
+        pgErr?.code || 'NO_CODE',
+        pgErr?.message || err
+      );
+      const isConnError = Boolean(pgErr?.code && pgErr.code.startsWith('08'));
+      res.status(isConnError ? 503 : 500).json({
+        error: 'Unable to load academic configuration.',
+        code: pgErr?.code || 'ACADEMICS_CONFIG_ERROR',
+        ...(req.requestId ? { requestId: req.requestId } : {}),
+      });
     }
   }
 );

@@ -3,7 +3,7 @@
 
 -- 1. Migration Ledger (for fast idempotent serverless cold-start checks)
 CREATE TABLE IF NOT EXISTS schema_migrations (
-  filename TEXT PRIMARY KEY,
+  version TEXT PRIMARY KEY,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

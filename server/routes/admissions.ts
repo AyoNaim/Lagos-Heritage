@@ -426,8 +426,16 @@ admissionsRouter.get('/admin/list', authenticateMiddleware, requirePermission('a
            ORDER BY a.updated_at DESC`
         ));
 
-    const enriched = await enrichApplications(rows, false);
-    res.json({ applications: enriched });
+    const [enriched, classArms] = await Promise.all([
+      enrichApplications(rows, false),
+      db.query(
+        `SELECT ca.id AS class_arm_id, ca.arm_name, c.id AS class_id, c.name AS class_name, c.level_order
+         FROM class_arms ca
+         JOIN classes c ON c.id = ca.class_id
+         ORDER BY c.level_order ASC, ca.arm_name ASC`
+      ),
+    ]);
+    res.json({ applications: enriched, classArms });
   } catch (err) {
     console.error('[Admin Admissions List Error]', err);
     res.status(500).json({ error: 'Unable to fetch admissions queue.' });
